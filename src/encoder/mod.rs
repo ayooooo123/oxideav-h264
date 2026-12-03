@@ -46,6 +46,7 @@ pub mod deblock;
 pub mod deep;
 #[doc(hidden)]
 pub mod field;
+pub(crate) mod halfpel;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub mod intra4x4;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
@@ -64,8 +65,10 @@ pub mod multiref;
 pub mod nal;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub mod pad;
+pub(crate) mod plan;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub mod pps;
+pub(crate) mod quality;
 pub mod rate_control;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub mod rdo;
@@ -84,6 +87,7 @@ pub mod sp;
 pub mod sps;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub mod transform;
+pub(crate) mod uni;
 
 use crate::cavlc::CoeffTokenContext;
 
@@ -716,9 +720,43 @@ pub struct EncoderConfig {
     /// 4:2:0, else 1 — this encoder codes `frame_mbs_only_flag = 1`).
     /// Default 0.
     pub crop_bottom: u32,
+    /// Worker budget for the picture encoders. `1` (the default) runs
+    /// everything on the calling thread. Above one, the motion search
+    /// of every macroblock of a P / B picture runs ahead of the
+    /// macroblock loop on that many threads
+    /// (`std::thread::scope`); the coded stream is byte-identical for
+    /// every value. `0` is treated as `1`.
+    pub threads: usize,
+    /// Allow P_8x8 macroblocks (four P_L0_8x8 partitions, one motion
+    /// vector each) in P pictures. Default `true`; `false` keeps P
+    /// macroblocks to one vector (P_Skip / P_L0_16x16).
+    pub p_8x8: bool,
+    /// Search / decision effort of the shared I / P mode-decision core
+    /// (`encoder::uni`, used by [`session::EncoderSession`] for 8-bit
+    /// 4:2:0 pictures): `0` fastest (one vector per macroblock
+    /// shape decision off, plain dead-zone quantiser), `1` default
+    /// (all P partitions down to 8x8, rate-aware level decisions),
+    /// `2` thorough (SATD sub-sample search, two fully coded
+    /// partition candidates, every Intra_16x16 mode fully coded).
+    /// Values above 2 are treated as 2.
+    pub effort: u8,
+    /// Adaptive quantisation strength of the shared mode-decision core
+    /// (`encoder::uni`): each macroblock's QP is offset by `strength`
+    /// per doubling of its luma variance relative to the picture
+    /// (finer on flat areas, coarser on texture; `mb_qp_delta`,
+    /// §7.4.5). `0.0` (default) codes every macroblock at the picture
+    /// QP.
+    pub aq_strength: f32,
 }
 
 impl EncoderConfig {
+    /// Set [`EncoderConfig::aq_strength`].
+    #[must_use]
+    pub fn with_aq_strength(mut self, v: f32) -> Self {
+        self.aq_strength = v;
+        self
+    }
+
     /// Set [`EncoderConfig::width`].
     #[must_use]
     pub fn with_width(mut self, v: u32) -> Self {
@@ -893,6 +931,27 @@ impl EncoderConfig {
         self.table_8_10_cy_offset = v;
         self
     }
+
+    /// Set [`EncoderConfig::threads`].
+    #[must_use]
+    pub fn with_threads(mut self, v: usize) -> Self {
+        self.threads = v;
+        self
+    }
+
+    /// Set [`EncoderConfig::effort`].
+    #[must_use]
+    pub fn with_effort(mut self, v: u8) -> Self {
+        self.effort = v;
+        self
+    }
+
+    /// Set [`EncoderConfig::p_8x8`].
+    #[must_use]
+    pub fn with_p_8x8(mut self, v: bool) -> Self {
+        self.p_8x8 = v;
+        self
+    }
 }
 
 impl EncoderConfig {
@@ -923,8 +982,12 @@ impl EncoderConfig {
             transform_8x8: false,
             scaling_matrix: ScalingMatrixMode::default(),
             table_8_10_cy_offset: 0,
+            threads: 1,
+            p_8x8: true,
+            effort: 1,
             crop_right: 0,
             crop_bottom: 0,
+            aq_strength: 0.0,
         }
     }
 }
@@ -1425,7 +1488,7 @@ impl InterMbStateSnapshot {
         intra_grid: &IntraGrid,
         mv_grid: &MvGrid,
         mb_addr: usize,
-        _width_mbs: usize,
+        chroma_array_type: u32,
         pending_skip: u32,
     ) -> Self {
         Self {
@@ -1441,7 +1504,7 @@ impl InterMbStateSnapshot {
                 nc_grid,
                 intra_grid,
                 mb_addr,
-                1,
+                chroma_array_type,
             ),
             mv_l0: *mv_grid.slot(mb_x, mb_y),
             mv_l1: None,
@@ -1464,7 +1527,7 @@ impl InterMbStateSnapshot {
         mv_grid_l0: &MvGrid,
         mv_grid_l1: &MvGrid,
         mb_addr: usize,
-        _width_mbs: usize,
+        chroma_array_type: u32,
         pending_skip: u32,
     ) -> Self {
         Self {
@@ -1480,7 +1543,7 @@ impl InterMbStateSnapshot {
                 nc_grid,
                 intra_grid,
                 mb_addr,
-                1,
+                chroma_array_type,
             ),
             mv_l0: *mv_grid_l0.slot(mb_x, mb_y),
             mv_l1: Some(*mv_grid_l1.slot(mb_x, mb_y)),
@@ -1677,6 +1740,22 @@ impl Encoder {
     /// CABAC entry points in [`crate::encoder::cabac_path`]).
     pub fn config(&self) -> &EncoderConfig {
         &self.cfg
+    }
+
+    /// Set the worker budget ([`EncoderConfig::threads`]); the coded
+    /// streams do not depend on it. `0` is treated as `1`.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.cfg.threads = threads.max(1);
+    }
+
+    /// The same encoder under another worker budget.
+    pub(crate) fn with_thread_budget(&self, threads: usize) -> Encoder {
+        let mut cfg = self.cfg.clone();
+        cfg.threads = threads.max(1);
+        Encoder {
+            cfg,
+            idr_pic_id: self.idr_pic_id,
+        }
     }
 
     /// §7.4.3 `idr_pic_id` the next IDR picture will carry.
@@ -2749,11 +2828,50 @@ impl Encoder {
         mb_qp_delta: i32,
         nb: Option<(bool, bool, bool)>,
     ) -> MbTrial {
-        debug_assert!(
-            matches!(self.cfg.chroma_format_idc, 0 | 1) || mb_qp_delta == 0,
-            "round-430 row modulation (non-zero mb_qp_delta) is 4:2:0/4:0:0-only; \
-             the 4:2:2 / 4:4:4 writer branches still hard-code delta 0",
-        );
+        self.encode_mb_intra16x16_at(
+            frame,
+            mb_x,
+            mb_y,
+            qp_y,
+            qp_c,
+            chroma_width,
+            chroma_height,
+            recon_y,
+            recon_u,
+            recon_v,
+            sw,
+            nc_grid,
+            intra_grid,
+            mb_qp_delta,
+            nb,
+            0,
+        )
+    }
+
+    /// [`Self::encode_mb_intra16x16`] for any slice type:
+    /// `mb_type_offset` is 0 in an I slice, 5 in a P slice (Table 7-13)
+    /// and 23 in a B slice (Table 7-14) — the macroblock layer after
+    /// `mb_type` is the same in all three.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_mb_intra16x16_at(
+        &self,
+        frame: &YuvFrame<'_>,
+        mb_x: usize,
+        mb_y: usize,
+        qp_y: i32,
+        qp_c: i32,
+        chroma_width: usize,
+        chroma_height: usize,
+        recon_y: &mut [u8],
+        recon_u: &mut [u8],
+        recon_v: &mut [u8],
+        sw: &mut BitWriter,
+        nc_grid: &mut CavlcNcGrid,
+        intra_grid: &mut IntraGrid,
+        mb_qp_delta: i32,
+        nb: Option<(bool, bool, bool)>,
+        mb_type_offset: u32,
+    ) -> MbTrial {
         let width = self.cfg.width as usize;
         let height = self.cfg.height as usize;
         let lambda = lambda_ssd(qp_y, true);
@@ -3071,6 +3189,52 @@ impl Encoder {
 
         // ------- Emit MB syntax -------
         let nc_dc_ctx = CoeffTokenContext::Numeric(nc_dc);
+        // The macroblock writer for an explicit chroma layout, in an I
+        // slice or (with the Table 7-13 / 7-14 offset on mb_type) in a
+        // P / B slice.
+        #[allow(clippy::too_many_arguments)]
+        let write_i16x16 = |sw: &mut BitWriter,
+                            pred_mode: u8,
+                            intra_chroma_pred_mode: u8,
+                            cbp_luma: u8,
+                            cbp_chroma: u8,
+                            mb_qp_delta: i32,
+                            dc: &[i32; 16],
+                            ac: &[[i32; 16]; 16],
+                            ac_nc: &[i32; 16],
+                            chroma: crate::encoder::macroblock::ChromaWriteKind<'_>,
+                            nc_ctx: CoeffTokenContext| {
+            if mb_type_offset == 0 {
+                crate::encoder::macroblock::write_intra16x16_mb_chroma(
+                    sw,
+                    pred_mode,
+                    intra_chroma_pred_mode,
+                    cbp_luma,
+                    cbp_chroma,
+                    mb_qp_delta,
+                    dc,
+                    ac,
+                    ac_nc,
+                    chroma,
+                    nc_ctx,
+                )
+            } else {
+                crate::encoder::macroblock::write_intra16x16_mb_in_inter_slice_chroma(
+                    sw,
+                    mb_type_offset,
+                    pred_mode,
+                    intra_chroma_pred_mode,
+                    cbp_luma,
+                    cbp_chroma,
+                    mb_qp_delta,
+                    dc,
+                    ac,
+                    ac_nc,
+                    chroma,
+                    nc_ctx,
+                )
+            }
+        };
         if chroma_array_type == 1 {
             let chroma_block = chroma_block_for_mask.as_ref().unwrap();
             let (nc_cb, nc_cr) = derive_chroma_ac_nc_and_commit_totals(
@@ -3103,12 +3267,17 @@ impl Encoder {
                 chroma_ac_nc_cb: nc_cb,
                 chroma_ac_nc_cr: nc_cr,
             };
-            write_intra16x16_mb(sw, &mb_cfg, nc_dc_ctx).expect("write Intra16x16 mb");
+            if mb_type_offset == 0 {
+                write_intra16x16_mb(sw, &mb_cfg, nc_dc_ctx).expect("write Intra16x16 mb");
+            } else {
+                write_intra16x16_mb_in_inter_slice(sw, &mb_cfg, mb_type_offset, nc_dc_ctx)
+                    .expect("write Intra16x16 mb in an inter slice");
+            }
         } else if chroma_array_type == 0 {
             // Round-448 — monochrome: luma syntax only. No
             // intra_chroma_pred_mode (§7.3.5.1), no chroma residual
             // (§7.3.5.3); `ChromaWriteKind::Mono` emits nothing.
-            crate::encoder::macroblock::write_intra16x16_mb_chroma(
+            write_i16x16(
                 sw,
                 best_luma_mode.as_u8(),
                 /* intra_chroma_pred_mode: absent at ChromaArrayType 0 */ 0,
@@ -3135,13 +3304,13 @@ impl Encoder {
                 &chroma_block.ac_cr,
                 2,
             );
-            crate::encoder::macroblock::write_intra16x16_mb_chroma(
+            write_i16x16(
                 sw,
                 best_luma_mode.as_u8(),
                 best_chroma_mode_u8,
                 cbp_luma,
                 cbp_chroma,
-                0,
+                mb_qp_delta,
                 &dc_levels,
                 &luma_ac_levels,
                 &luma_ac_nc,
@@ -3173,13 +3342,13 @@ impl Encoder {
                 derive_plane_nc_444_i16x16(nc_grid, mb_addr, false, cbp_luma, &cb_ac_scan_444);
             let (cr_dc_nc, cr_ac_nc) =
                 derive_plane_nc_444_i16x16(nc_grid, mb_addr, true, cbp_luma, &cr_ac_scan_444);
-            crate::encoder::macroblock::write_intra16x16_mb_chroma(
+            write_i16x16(
                 sw,
                 best_luma_mode.as_u8(),
                 /* intra_chroma_pred_mode: ignored for 4:4:4 */ 0,
                 cbp_luma,
                 cbp_chroma,
-                0,
+                mb_qp_delta,
                 &dc_levels,
                 &luma_ac_levels,
                 &luma_ac_nc,
@@ -4899,6 +5068,9 @@ pub struct EncodedP {
     /// `luma.is_some()` means a non-identity fade weighting was
     /// elected.
     pub pred_weight_table: Option<ExplicitPredWeightTableL0>,
+    /// Round-497 — number of macroblocks coded as P_Skip (reported by
+    /// the shared mode-decision core; 0 from the other paths).
+    pub skipped_mb_count: u32,
 }
 
 impl EncodedP {
@@ -4929,6 +5101,7 @@ impl EncodedP {
             partition_mvs,
             i8x8_mb_count,
             pred_weight_table,
+            skipped_mb_count: 0,
         }
     }
 }
@@ -6576,6 +6749,23 @@ impl Encoder {
         } else {
             &me_plane
         };
+        // Every macroblock's motion search (16x16 and the four 8x8
+        // cells) runs ahead of the loop, on the thread budget.
+        let _plan = plan::MotionPlan::install(
+            frame.y,
+            self.cfg.width as usize,
+            me_luma,
+            prev.width as usize,
+            prev.width,
+            prev.height,
+            width_mbs as usize,
+            height_mbs as usize,
+            plan::PlanSpec {
+                range: (16, 16),
+                cell_range: Some((16, 16)),
+            },
+            self.cfg.threads,
+        );
 
         let mut sw = BitWriter::new();
         write_p_slice_header(
@@ -6789,6 +6979,7 @@ impl Encoder {
             partition_mvs,
             i8x8_mb_count,
             pred_weight_table: p_wp_table,
+            skipped_mb_count: 0,
         }
     }
 
@@ -6888,7 +7079,7 @@ impl Encoder {
         }
         let chroma_w = chroma_width as u32;
         let chroma_h = chroma_height as u32;
-        let (pred_u, pred_v): (Vec<i32>, Vec<i32>) = match chroma_array_type {
+        let (mut pred_u, mut pred_v): (Vec<i32>, Vec<i32>) = match chroma_array_type {
             // Round-448 — 4:0:0: no chroma planes to predict.
             0 => (Vec::new(), Vec::new()),
             3 => (
@@ -6979,14 +7170,11 @@ impl Encoder {
         // On smooth or lightly-quantised content the two paths converge
         // (often identical SADs) → 4MV is never picked → no regression
         // on the round 16/17/18 PSNR fixtures.
-        // Round-397 — the 4MV P_8x8 writer's per-4x4 chroma predictor
-        // assembly is 4:2:0-only; the 4:2:2 / 4:4:4 encoder keeps the
-        // single-MV shapes (P_Skip / P_L0_16x16).
-        let try_4mv = chroma_array_type == 1
+        let try_4mv = self.cfg.p_8x8
             && me_16x16_sad >= 1024
             && (me_4mv_sad_sum as u64) * 10 < (me_16x16_sad as u64) * 7;
 
-        if try_4mv {
+        if try_4mv && chroma_array_type == 1 {
             return self.encode_p_mb_4mv(
                 frame,
                 prev,
@@ -7009,6 +7197,86 @@ impl Encoder {
                 me_4mv,
             );
         }
+
+        // 4:0:0 / 4:2:2 / 4:4:4 — the P_8x8 macroblock (four PL08x8
+        // partitions) continues through this function: the composite
+        // predictor replaces the single-MV one, and the residual,
+        // reconstruction and writer below serve both shapes (a P_8x8
+        // macroblock is never skipped, and with one MV per 8x8 it keeps
+        // the §7.3.5 choice of transform size).
+        // The four vectors and their §7.3.5.2 differences.
+        type FourMv = ([Mv; 4], [(i32, i32); 4]);
+        let four_mv: Option<FourMv> = try_4mv.then(|| {
+            let mvs: [Mv; 4] = std::array::from_fn(|i| Mv::new(me_4mv[i].mv_x, me_4mv[i].mv_y));
+            // §8.4.1.3 — each partition's predictor sees the partitions
+            // before it in the macroblock.
+            let mut mvds = [(0i32, 0i32); 4];
+            let mut inflight_avail = [false; 4];
+            let mut mv_inflight = [Mv::ZERO; 4];
+            let mut ref_inflight = [-1i32; 4];
+            for sub_idx in 0..4usize {
+                let p = mvp_for_p_8x8_partition(
+                    mv_grid,
+                    mb_x,
+                    mb_y,
+                    sub_idx,
+                    ref_idx,
+                    inflight_avail,
+                    mv_inflight,
+                    ref_inflight,
+                );
+                mvds[sub_idx] = (mvs[sub_idx].x - p.x, mvs[sub_idx].y - p.y);
+                inflight_avail[sub_idx] = true;
+                mv_inflight[sub_idx] = mvs[sub_idx];
+                ref_inflight[sub_idx] = ref_idx;
+            }
+            // Chroma tile of the macroblock and of one 8x8 partition.
+            let (ct_w, ct_h) = chroma_tile_dims(chroma_array_type);
+            let (pw, ph) = (ct_w / 2, ct_h / 2);
+            for (sub_idx, &mv) in mvs.iter().enumerate() {
+                let (sub_x, sub_y) = (sub_idx % 2, sub_idx / 2);
+                let py = build_inter_pred_luma_8x8(
+                    prev.recon_y,
+                    prev.width,
+                    prev.height,
+                    mb_x,
+                    mb_y,
+                    sub_x,
+                    sub_y,
+                    mv,
+                );
+                for j in 0..8usize {
+                    pred_y[(sub_y * 8 + j) * 16 + sub_x * 8..][..8]
+                        .copy_from_slice(&py[j * 8..][..8]);
+                }
+                if chroma_array_type != 0 {
+                    for (plane, pred) in [(prev.recon_u, &mut pred_u), (prev.recon_v, &mut pred_v)]
+                    {
+                        let pc = build_chroma_rect_pred_fmt(
+                            plane,
+                            chroma_w,
+                            chroma_h,
+                            mb_x * ct_w + sub_x * pw,
+                            mb_y * ct_h + sub_y * ph,
+                            pw,
+                            ph,
+                            mv,
+                            chroma_array_type,
+                        );
+                        for j in 0..ph {
+                            pred[(sub_y * ph + j) * ct_w + sub_x * pw..][..pw]
+                                .copy_from_slice(&pc[j * pw..][..pw]);
+                        }
+                    }
+                }
+            }
+            // §8.4.2.3.2 explicit luma weighting is per sample: apply it
+            // to the assembled predictor.
+            if let Some(wp) = qp_tracker.wp_l0 {
+                wp.apply(&mut pred_y);
+            }
+            (mvs, mvds)
+        });
 
         // 4. Compute the luma residual, transform, AC-quantize, inverse,
         //    and reconstruct. §8.5.9 — inter MBs quantise / dequantise
@@ -7226,7 +7494,11 @@ impl Encoder {
         // §7.4.5 — P_Skip infers refIdxL0 = 0 (§8.4.1.1), so a
         // macroblock predicting from another reference is never
         // skipped.
-        let is_skip = ref_idx == 0 && chosen_mv == skip_mv && cbp_luma == 0 && cbp_chroma == 0;
+        let is_skip = four_mv.is_none()
+            && ref_idx == 0
+            && chosen_mv == skip_mv
+            && cbp_luma == 0
+            && cbp_chroma == 0;
 
         if is_skip {
             // P_Skip: do NOT emit any MB syntax; just bump pending_skip
@@ -7487,13 +7759,18 @@ impl Encoder {
             chroma_ac_nc_cr: [0; 8],
         };
         let _ = luma_4x4_quant_raster; // already folded into recon_block_residual
+        let four_mvds = four_mv.as_ref().map(|(_, mvds)| mvds);
+        // The motion of the four 8x8 quadrants (one vector repeated for
+        // P_L0_16x16).
+        let mvs_8x8: [Mv; 4] = four_mv.map_or([chosen_mv; 4], |(mvs, _)| mvs);
         match chroma_array_type {
             // Round-448 — 4:0:0: luma-only P_L0_16x16 syntax; the
             // Table 9-4(b) inter CBP column applies (shared with 4:4:4).
             0 => {
-                crate::encoder::macroblock::write_p_l0_16x16_mb_chroma(
+                crate::encoder::macroblock::write_p_16x16_or_8x8_mb_chroma(
                     sw,
                     &mb_cfg,
+                    four_mvds,
                     qp_tracker.num_ref_idx_l0_active_minus1(),
                     0,
                     crate::encoder::macroblock::ChromaWriteKind::Mono,
@@ -7515,9 +7792,10 @@ impl Encoder {
                     cbp_luma,
                     &cr444.levels_scan,
                 );
-                crate::encoder::macroblock::write_p_l0_16x16_mb_chroma(
+                crate::encoder::macroblock::write_p_16x16_or_8x8_mb_chroma(
                     sw,
                     &mb_cfg,
+                    four_mvds,
                     qp_tracker.num_ref_idx_l0_active_minus1(),
                     3,
                     crate::encoder::macroblock::ChromaWriteKind::Yuv444Inter {
@@ -7540,9 +7818,10 @@ impl Encoder {
                     &v_ac8,
                     2,
                 );
-                crate::encoder::macroblock::write_p_l0_16x16_mb_chroma(
+                crate::encoder::macroblock::write_p_16x16_or_8x8_mb_chroma(
                     sw,
                     &mb_cfg,
+                    four_mvds,
                     qp_tracker.num_ref_idx_l0_active_minus1(),
                     2,
                     crate::encoder::macroblock::ChromaWriteKind::Yuv422 {
@@ -7566,9 +7845,10 @@ impl Encoder {
                     &v_ac_levels,
                     1,
                 );
-                crate::encoder::macroblock::write_p_l0_16x16_mb_chroma(
+                crate::encoder::macroblock::write_p_16x16_or_8x8_mb_chroma(
                     sw,
                     &mb_cfg,
+                    four_mvds,
                     qp_tracker.num_ref_idx_l0_active_minus1(),
                     1,
                     crate::encoder::macroblock::ChromaWriteKind::Yuv420 {
@@ -7584,13 +7864,13 @@ impl Encoder {
             }
         }
 
-        // Update mv_grid + intra_grid for subsequent MBs. P_L0_16x16
-        // → all four 8x8 partitions carry the same MV / ref_idx.
+        // Update mv_grid + intra_grid for subsequent MBs: one MV /
+        // ref_idx per 8x8 quadrant.
         *mv_grid.slot_mut(mb_x, mb_y) = MvGridSlot {
             available: true,
             is_intra: false,
             ref_idx_l0_8x8: [ref_idx; 4],
-            mv_l0_8x8: [chosen_mv; 4],
+            mv_l0_8x8: mvs_8x8,
         };
         let s = intra_grid.slot_mut(mb_x, mb_y);
         s.available = true;
@@ -7626,10 +7906,14 @@ impl Encoder {
             }
         };
 
-        let mv_t = (
-            chosen_mv.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            chosen_mv.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-        );
+        let mv_l0: [(i16, i16); 16] = std::array::from_fn(|blk| {
+            let (bx, by) = LUMA_4X4_BLK[blk];
+            let mv = mvs_8x8[2 * (by / 2) + bx / 2];
+            (
+                mv.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                mv.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            )
+        });
         MbDeblockInfo {
             is_intra: false,
             // §7.4.5 chain: qp_tracker.cur is qp_y when this MB coded
@@ -7639,7 +7923,7 @@ impl Encoder {
             luma_nonzero_4x4,
             chroma_nonzero_4x4,
             transform_size_8x8_flag: transform_size_8x8,
-            mv_l0: [mv_t; 16],
+            mv_l0,
             ref_idx_l0: [ref_idx as i8; 4],
             ref_poc_l0: [ref_key; 4],
             ..Default::default()
@@ -8018,10 +8302,7 @@ impl Encoder {
         pending_skip: &mut u32,
         qp_tracker: &mut MbQpTracker,
     ) -> MbDeblockInfo {
-        // Round-397 — the Intra_16x16-in-inter trial body is
-        // 4:2:0-only (its chroma trial + snapshot windows are 8x8);
-        // 4:2:2 / 4:4:4 P-slices take the pure-inter path.
-        if !self.cfg.intra_in_inter || self.cfg.chroma_format_idc != 1 {
+        if !self.cfg.intra_in_inter {
             return self.encode_p_mb(
                 frame,
                 prev,
@@ -8062,7 +8343,7 @@ impl Encoder {
             intra_grid,
             mv_grid,
             mb_addr,
-            width_mbs,
+            self.cfg.chroma_format_idc,
             *pending_skip,
         );
         let pre_bits = sw.bits_emitted();
@@ -8118,7 +8399,7 @@ impl Encoder {
             intra_grid,
             mv_grid,
             mb_addr,
-            width_mbs,
+            self.cfg.chroma_format_idc,
             *pending_skip,
         );
 
@@ -8345,6 +8626,30 @@ impl Encoder {
         mb_qp_delta: i32,
         nb: Option<(bool, bool, bool)>,
     ) {
+        if self.cfg.chroma_format_idc != 1 {
+            // 4:0:0 / 4:2:2 / 4:4:4 — the I-slice Intra_16x16 coder
+            // (every chroma layout) with the slice type's mb_type
+            // offset.
+            self.encode_mb_intra16x16_at(
+                frame,
+                mb_x,
+                mb_y,
+                qp_y,
+                qp_c,
+                chroma_width,
+                chroma_height,
+                recon_y,
+                recon_u,
+                recon_v,
+                sw,
+                nc_grid,
+                intra_grid,
+                mb_qp_delta,
+                nb,
+                mb_type_offset,
+            );
+            return;
+        }
         let width = self.cfg.width as usize;
         let height = self.cfg.height as usize;
         let lambda = lambda_ssd(qp_y, true);
@@ -11595,6 +11900,18 @@ impl Encoder {
             _ => (self.cfg.height / 2) as usize,
         };
 
+        // Both lists' motion searches of every macroblock run ahead of
+        // the loop, on the thread budget.
+        let _plans = plan::install_b(
+            frame.y,
+            width,
+            ref_l0,
+            ref_l1,
+            width_mbs as usize,
+            height_mbs as usize,
+            self.cfg.threads,
+        );
+
         // SPS/PPS are not re-emitted for non-IDR slices.
         let mut stream: Vec<u8> = Vec::new();
 
@@ -14409,10 +14726,7 @@ impl Encoder {
         weighted: Option<WeightedBipredLuma>,
         qp_tracker: &mut MbQpTracker,
     ) -> MbDeblockInfo {
-        // Round-397 — the Intra_16x16-in-inter trial body is
-        // 4:2:0-only (its chroma trial + snapshot windows are 8x8);
-        // 4:2:2 / 4:4:4 B-slices take the pure-inter path.
-        if !self.cfg.intra_in_inter || self.cfg.chroma_format_idc != 1 {
+        if !self.cfg.intra_in_inter {
             return self.encode_b_mb(
                 frame,
                 ref_l0,
@@ -14458,7 +14772,7 @@ impl Encoder {
             mv_grid_l0,
             mv_grid_l1,
             mb_addr,
-            width_mbs,
+            self.cfg.chroma_format_idc,
             *pending_skip,
         );
         let pre_bits = sw.bits_emitted();
@@ -14520,7 +14834,7 @@ impl Encoder {
             mv_grid_l0,
             mv_grid_l1,
             mb_addr,
-            width_mbs,
+            self.cfg.chroma_format_idc,
             *pending_skip,
         );
 

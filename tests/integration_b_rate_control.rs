@@ -345,7 +345,13 @@ fn constant_qp_b_session_decodes_and_matches_reference() {
     cfg.gop_length = 15;
     cfg.b_frames = 2;
     let (stream, infos, sources) = run_b_session(EncoderSession::new(cfg), 45);
-    assert!(infos.iter().all(|s| s.qp == 28));
+    // P pictures at the session QP, B pictures coarser by the B
+    // offset (2), IDR pictures finer by the automatic offset (2..=6).
+    assert!(infos.iter().all(|s| match s.kind {
+        SessionFrameKind::Idr => (22..=26).contains(&s.qp),
+        SessionFrameKind::B => s.qp == 30,
+        _ => s.qp == 28,
+    }));
     assert!(infos.iter().all(|s| s.sei_bits == 0 && s.filler_bits == 0));
     let own = decode_own(&stream);
     assert_eq!(own.len(), infos.len());

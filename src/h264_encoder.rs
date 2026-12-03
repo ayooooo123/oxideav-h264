@@ -142,6 +142,30 @@ pub struct H264EncoderOptions {
     /// (4-byte length-prefixed NAL units without parameter sets /
     /// filler; `extradata` = `AVCDecoderConfigurationRecord`).
     pub format: String,
+    /// Round-495 — search / decision effort of the I and P pictures
+    /// of the 8-bit 4:2:0 path: 0 fastest, 1 default, 2 thorough.
+    pub effort: u32,
+    /// Round-495 — reference pictures a P picture may predict from
+    /// (8-bit 4:2:0 path; 1..=16, capped by the level's DPB size).
+    pub refs: u32,
+    /// Round-495 — `rc=cqp`, 8-bit 4:2:0 path: quantiser offset of IDR
+    /// pictures relative to `qp`: `auto` (default) or an integer in
+    /// −12..=12 (`0` codes every picture at `qp`).
+    pub i_qp_offset: String,
+    /// Round-497 — adaptive quantisation strength (8-bit 4:2:0 path):
+    /// QP offset per doubling of a macroblock's luma variance relative
+    /// to the picture, finer on flat areas and coarser on texture.
+    /// `0` turns it off; negative (the default, `-1`) means automatic:
+    /// 1.0 with `rc=crf`, off otherwise. At most 4.
+    pub aq_strength: f32,
+    /// Round-497 — quality target of `rc=crf` (0..=51, lower = better;
+    /// default 23). Pictures of middling complexity are coded near QP
+    /// `crf + 5`.
+    pub crf: f32,
+    /// Round-497 — quantiser offset of B pictures relative to P
+    /// pictures (`rc=cqp` / `rc=crf`, 8-bit 4:2:0 path; −12..=12,
+    /// default 2).
+    pub b_qp_offset: i32,
 }
 
 impl H264EncoderOptions {
@@ -169,6 +193,12 @@ impl Default for H264EncoderOptions {
             intra_4x4: true,
             intra_8x8: true,
             format: "annexb".to_string(),
+            effort: 1,
+            refs: 3,
+            i_qp_offset: "auto".to_string(),
+            aq_strength: -1.0,
+            crf: 23.0,
+            b_qp_offset: 2,
         }
     }
 }
@@ -183,9 +213,15 @@ impl CodecOptionsStruct for H264EncoderOptions {
         },
         OptionField {
             name: "rc",
-            kind: OptionKind::Enum(&["auto", "cqp", "cbr", "vbr"]),
+            kind: OptionKind::Enum(&["auto", "cqp", "cbr", "vbr", "crf"]),
             default: OptionValue::String(String::new()),
-            help: "rate-control mode (auto: cbr when a bitrate is known, else cqp; High-family layouts: cqp only)",
+            help: "rate-control mode (auto: cbr when a bitrate is known, else cqp; crf: constant quality target, no bit budget; High-family layouts: cqp only)",
+        },
+        OptionField {
+            name: "crf",
+            kind: OptionKind::F32,
+            default: OptionValue::F32(23.0),
+            help: "quality target of rc=crf (0..=51, lower = better); pictures of middling complexity land near QP crf + 5",
         },
         OptionField {
             name: "bitrate",
@@ -262,6 +298,36 @@ impl CodecOptionsStruct for H264EncoderOptions {
             help: "Intra_8x8 macroblocks (High-family path, with transform_8x8=true; 4:0:0 / 4:2:0 / 4:2:2)",
         },
         OptionField {
+            name: "effort",
+            kind: OptionKind::U32,
+            default: OptionValue::U32(1),
+            help: "search / decision effort of I and P pictures on the 8-bit 4:2:0 path: 0 fastest, 1 default, 2 thorough",
+        },
+        OptionField {
+            name: "refs",
+            kind: OptionKind::U32,
+            default: OptionValue::U32(3),
+            help: "reference pictures a P picture may predict from on the 8-bit 4:2:0 path (1..=16, capped by the level's DPB size)",
+        },
+        OptionField {
+            name: "i_qp_offset",
+            kind: OptionKind::String,
+            default: OptionValue::String(String::new()),
+            help: "rc=cqp on the 8-bit 4:2:0 path: quantiser offset of IDR pictures relative to qp; auto (default: -6..-2 from the previous GOP's P / IDR size ratio) or an integer -12..=12",
+        },
+        OptionField {
+            name: "aq_strength",
+            kind: OptionKind::F32,
+            default: OptionValue::F32(-1.0),
+            help: "adaptive quantisation on the 8-bit 4:2:0 path: QP offset per doubling of a macroblock's variance relative to the picture (0: off; -1, the default: 1.0 with rc=crf, else off; at most 4)",
+        },
+        OptionField {
+            name: "b_qp_offset",
+            kind: OptionKind::I32,
+            default: OptionValue::I32(2),
+            help: "rc=cqp / rc=crf on the 8-bit 4:2:0 path: quantiser offset of B pictures relative to P pictures (-12..=12)",
+        },
+        OptionField {
             name: "format",
             kind: OptionKind::Enum(&["annexb", "avcc"]),
             default: OptionValue::String(String::new()),
@@ -286,6 +352,12 @@ impl CodecOptionsStruct for H264EncoderOptions {
             "intra_4x4" => self.intra_4x4 = value.as_bool()?,
             "intra_8x8" => self.intra_8x8 = value.as_bool()?,
             "format" => self.format = value.as_str()?.to_string(),
+            "effort" => self.effort = value.as_u32()?,
+            "refs" => self.refs = value.as_u32()?,
+            "i_qp_offset" => self.i_qp_offset = value.as_str()?.to_string(),
+            "aq_strength" => self.aq_strength = value.as_f32()?,
+            "crf" => self.crf = value.as_f32()?,
+            "b_qp_offset" => self.b_qp_offset = value.as_i32()?,
             _ => unreachable!("guarded by SCHEMA"),
         }
         Ok(())
@@ -474,6 +546,9 @@ pub struct H264CodecEncoder {
     /// the session's display index so `pts` keeps counting across a
     /// re-configuration.
     pts_base: i64,
+    /// Worker budget from `Encoder::set_execution_context` (1 =
+    /// serial); kept across a mid-stream re-configuration.
+    threads: usize,
 }
 
 /// Where a request is coded.
@@ -488,7 +563,19 @@ impl H264CodecEncoder {
     /// outside [`accepted_pixel_formats`], a profile that does not
     /// admit the layout, or inconsistent rate-control settings.
     pub fn new(params: &CodecParameters) -> Result<Self> {
-        let opts: H264EncoderOptions = parse_options(&params.options)?;
+        // A pipeline forwards container track records to the encoder
+        // (keys namespaced like `mkv.*`, `mp4.*`): keys of another
+        // namespace are not ours to judge. Bare keys and `h264.*` keys
+        // are, and an unknown one is an error.
+        let mut own = oxideav_core::CodecOptions::new();
+        for (k, v) in params.options.iter() {
+            match k.split_once('.') {
+                Some(("h264", rest)) => own = own.set(rest, v),
+                Some(_) => {}
+                None => own = own.set(k, v),
+            }
+        }
+        let opts: H264EncoderOptions = parse_options(&own)?;
 
         let width = params
             .width
@@ -524,12 +611,38 @@ impl H264CodecEncoder {
         if opts.qp > 51 {
             return Err(Error::invalid(format!("qp {} out of 0..=51", opts.qp)));
         }
+        if !(0.0..=51.0).contains(&opts.crf) {
+            return Err(Error::invalid(format!("crf {} out of 0..=51", opts.crf)));
+        }
+        if !(opts.aq_strength == -1.0 || (0.0..=4.0).contains(&opts.aq_strength)) {
+            return Err(Error::invalid(format!(
+                "aq_strength {} out of 0..=4 (or -1 for automatic)",
+                opts.aq_strength
+            )));
+        }
+        if !(-12..=12).contains(&opts.b_qp_offset) {
+            return Err(Error::invalid(format!(
+                "b_qp_offset {} out of -12..=12",
+                opts.b_qp_offset
+            )));
+        }
         if opts.bframes > 16 {
             return Err(Error::invalid(format!(
                 "bframes {} out of 0..=16",
                 opts.bframes
             )));
         }
+        let i_qp_offset = match opts.i_qp_offset.as_str() {
+            "" | "auto" => None,
+            s => Some(
+                s.parse::<i32>()
+                    .ok()
+                    .filter(|v| (-12..=12).contains(v))
+                    .ok_or_else(|| {
+                        Error::invalid(format!("i_qp_offset '{s}': expected auto or -12..=12"))
+                    })?,
+            ),
+        };
         let avcc = match opts.format.as_str() {
             "" | "annexb" => false,
             "avcc" => true,
@@ -543,9 +656,18 @@ impl H264CodecEncoder {
         let coded_cf = layout.coded_chroma_format_idc();
         let bd = layout.bit_depth;
         let high_tools = opts.lossless || opts.transform_8x8 || !opts.deblock;
+        // The session codes High profile with the 8x8 transform too
+        // (and then with B pictures and every rate mode); the tools it
+        // does not have stay on the High-family encoder.
+        let session_high = is_8bit_420
+            && opts.transform_8x8
+            && !opts.lossless
+            && opts.deblock
+            && opts.intra_4x4
+            && opts.intra_8x8;
         let route = match opts.profile.as_str() {
             "" | "auto" => {
-                if is_8bit_420 && !high_tools {
+                if is_8bit_420 && (!high_tools || session_high) {
                     Route::Session
                 } else {
                     Route::Deep(min_profile_idc(coded_cf, bd, bd, opts.lossless))
@@ -574,6 +696,7 @@ impl H264CodecEncoder {
                 }
                 Route::Session
             }
+            "high" if session_high => Route::Session,
             "high" => Route::Deep(100),
             "high10" => Route::Deep(110),
             "high422" => Route::Deep(122),
@@ -601,6 +724,7 @@ impl H264CodecEncoder {
 
         let (backend, parameter_sets) = match route {
             Route::Session => {
+                let crf = opts.rc == "crf";
                 let mode = match opts.rc.as_str() {
                     "" | "auto" => {
                         if target_bitrate > 0 {
@@ -609,7 +733,7 @@ impl H264CodecEncoder {
                             None
                         }
                     }
-                    "cqp" => None,
+                    "cqp" | "crf" => None,
                     "cbr" => Some(RateControlMode::Cbr),
                     "vbr" => Some(RateControlMode::CappedVbr),
                     other => {
@@ -618,6 +742,7 @@ impl H264CodecEncoder {
                 };
 
                 let rate_control = match mode {
+                    None if crf => SessionRateControl::ConstantQuality(opts.crf),
                     None => SessionRateControl::ConstantQp(opts.qp as i32),
                     Some(m) => {
                         if target_bitrate == 0 {
@@ -667,6 +792,16 @@ impl H264CodecEncoder {
                     rate_control,
                     recovery_point_sei: false,
                     monochrome: coded_cf == 0,
+                    effort: opts.effort.min(2) as u8,
+                    refs: opts.refs.clamp(1, 16),
+                    i_qp_offset,
+                    b_qp_offset: opts.b_qp_offset,
+                    transform_8x8: opts.transform_8x8,
+                    aq_strength: match opts.aq_strength {
+                        s if s >= 0.0 => s,
+                        _ if crf => 1.0,
+                        _ => 0.0,
+                    },
                 });
                 if target_bitrate > 0 && mode.is_some() {
                     output_params.bit_rate = Some(u64::from(target_bitrate));
@@ -766,7 +901,21 @@ impl H264CodecEncoder {
             queue: VecDeque::new(),
             params: params.clone(),
             pts_base: 0,
+            threads: 1,
         })
+    }
+
+    /// Set the worker budget (see
+    /// [`EncoderSession::set_threads`]): `1`, the default, encodes on
+    /// the calling thread; more runs each P / B picture's motion
+    /// search, and the B pictures of a mini-GOP, on worker threads.
+    /// The packets are byte-identical for every budget. The
+    /// High-family path (`encoder::deep`) is serial at every budget.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads.max(1);
+        if let Backend::Session(s) = &mut self.backend {
+            s.set_threads(self.threads);
+        }
     }
 
     /// The `idr_pic_id` the next IDR of the current backend carries.
@@ -825,6 +974,7 @@ impl H264CodecEncoder {
             Backend::Deep(d) => d.next_idr_pic_id = idr_pic_id,
         }
         self.backend = fresh.backend;
+        self.set_threads(self.threads);
         self.layout = fresh.layout;
         self.width = fresh.width;
         self.height = fresh.height;
@@ -915,6 +1065,10 @@ impl H264CodecEncoder {
 }
 
 impl CoreEncoder for H264CodecEncoder {
+    fn set_execution_context(&mut self, ctx: &oxideav_core::ExecutionContext) {
+        self.set_threads(ctx.threads);
+    }
+
     fn codec_id(&self) -> &CodecId {
         &self.codec_id
     }

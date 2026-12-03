@@ -9,6 +9,227 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Quality-targeted rate mode** — `rc=crf` with a `crf` option
+  (0..=51, default 23) on the registry encoder,
+  `SessionRateControl::ConstantQuality` /
+  `SessionConfig::constant_quality` on the session; 8-bit 4:2:0 /
+  4:0:0, I / P / B, both entropy coders. No bit budget: each picture's
+  quantiser follows from a constant quality target and from what the
+  pictures coded so far measured at their quantisers (structural
+  similarity of the reconstruction over the visible 8x8 luma blocks).
+  Pictures of middling complexity land near QP `crf + 5`; content a
+  quantiser leaves cleaner than the target is coded up to 5 QP
+  coarser, harder content up to 5 finer. I pictures are finer than
+  the P level by the I offset (2 for the first picture of a stream,
+  then as measured per GOP; none with `gop=1`) and re-coded at most
+  twice while the measurement moves the level; B pictures
+  `b_qp_offset` coarser. At equal total size over eight clips the
+  spread of luma SSIM across clips is 0.55 – 1.19 dB (standard
+  deviation) against 2.95 – 3.10 dB for constant QP.
+- **Adaptive quantisation** — `aq_strength` (registry),
+  `SessionConfig::aq_strength`, `EncoderConfig::aq_strength`: a
+  quantiser offset per macroblock (`mb_qp_delta`, §7.4.5) from the
+  variance of its 8x8 luma blocks relative to the picture, finer on
+  flat areas and coarser on texture, under both entropy coders, in
+  I / P / B pictures and with every rate mode. Strength 1.0: −4.9 %
+  rate at equal luma SSIM, +2.4 % at equal PSNR. Off by default
+  except with `rc=crf` (1.0).
+- **B pictures in the shared mode-decision core** (`encoder::uni`,
+  session and registry encoder, both entropy coders): B_Skip /
+  B_Direct_16x16 with spatial direct prediction (§8.4.1.2.2), one or
+  two partitions each predicted from list 0, list 1 or both (every
+  Table 7-14 type), B_8x8 with direct / L0 / L1 / Bi sub-macroblocks,
+  the intra alternatives — each by `SSD + λ·bits`, so CAVLC and CABAC
+  reconstruct identical B pictures too. `b_qp_offset` (default 2):
+  B pictures coarser than P pictures under `rc=cqp` / `rc=crf`.
+  BD-rate of `bframes=2` against a black-box encoder with two B
+  pictures: +20.5 % → +2.3 % (CABAC), +49.0 % → +11.0 % (CAVLC
+  against its CABAC); 6 – 10 times faster on one thread. The older
+  per-entropy-coder B paths remain behind the stateless
+  `Encoder::encode_b*` entry points.
+- **8x8 transform and Intra_8x8 in the shared core — High profile on
+  the session path**: `transform_8x8=true` for 8-bit 4:2:0 / grey
+  input (with the default `deblock`, `intra_4x4`, `intra_8x8` and no
+  `lossless`) is now coded by the session — per macroblock the 4x4 or
+  8x8 luma transform for inter residuals and Intra_8x8 next to
+  Intra_4x4 / Intra_16x16, chosen by cost, both entropy coders — and
+  so gains B pictures, several reference pictures and every rate mode
+  (`SessionConfig::transform_8x8`). Worth 1.4 – 2.5 BD-rate points.
+  These streams change; the other High-family routes do not.
+- **Wavefront threading of the session**: under a worker budget the
+  macroblock rows of an I, P or B picture are analysed concurrently
+  (a row follows the row above one macroblock behind) and the slice
+  is written afterwards; byte-identical streams at every thread count.
+  1280x720: 18 → 91 fps at 8 threads (`effort=1`, CABAC),
+  33 → 136 fps with `bframes=2`. Rate-controlled pictures keep their
+  rows in sequence.
+- `EncodedP::skipped_mb_count`.
+- `examples/size_sweep` (picture-size sweep against a black-box
+  decoder); `examples/rd_compare` reports luma SSIM and its BD-rate,
+  and takes `--ref-standalone`, `--ref-bf`, `--ref-cavlc`.
+
+### Changed
+
+- **Pictures that are not whole macroblocks: the decisions see the
+  visible picture only** (shared mode-decision core). Distortion is
+  summed over the visible samples, the motion search ignores the
+  padding, an intra block entirely in the padding takes the cheapest
+  mode with no residual, and the residual of a block that straddles
+  the picture edge is continued flat into the padding instead of
+  coding whatever the padding holds. A last column / row showing
+  fewer than 8 samples counts 8. Streams of sizes off the macroblock
+  grid change (0 – 0.9 % smaller at equal PSNR at QP 18 – 30); streams
+  of whole-macroblock sizes do not.
+- Speed of the shared core on one thread: the SATD, SAD and
+  averaged-prediction loops of the motion search run on fixed-width
+  rows — 15 – 20 % less CPU time, byte-identical streams.
+- Bit-identity pins: the B access units of the two B-picture streams
+  re-pinned (new B decisions, `b_qp_offset`, `frame_num`); every I
+  and P access unit of every pinned stream is unchanged.
+- **One mode-decision core for the I and P pictures of the 8-bit
+  4:2:0 / 4:0:0 encoder** (`encoder::uni`; `EncoderSession` and the
+  registry encoder use it, the stateless `Encoder::encode_idr` /
+  `encode_p` entry points are unchanged). Analysis produces a decided
+  macroblock (class, partitions, vectors, intra modes, levels,
+  reconstruction); a CAVLC or a CABAC writer serialises it. Every
+  decision is `SSD + λ·bits` with the exact CAVLC length of the
+  candidate's macroblock layer as the rate, for both entropy coders —
+  so **`cabac=true` and `cabac=false` now reconstruct identical
+  pictures** (they used to differ by up to 2.3 dB in chroma: the CABAC
+  path had its own quantiser rounding, no intra macroblocks in P
+  pictures, a different trellis and the chroma-mode bug below). What
+  the core does that the two old paths did not:
+  - P pictures: P_Skip decided by cost against the coded alternatives,
+    P_L0_16x16 / 16x8 / 8x16 / P_8x8 chosen by search cost and then by
+    full cost, Intra_16x16 and Intra_4x4 as alternatives under both
+    entropy coders;
+  - motion search ranked by `distortion + λ·bits(mvd)` against the
+    §8.4.1.3 predictor of the partition, from the neighbours' /
+    co-located vectors, with SATD sub-sample refinement;
+  - **several reference pictures** (`refs`, default 3): per-macroblock
+    reference choice with `ref_idx_l0` in both entropy coders, sliding
+    window DPB capped by the level;
+  - Intra_4x4 with all nine modes per block and §8.3.1.2 neighbour
+    availability, Intra_16x16 with all four, intra chroma mode by SATD;
+  - rate-aware quantisation: a level of magnitude one is dropped when
+    `error² + λ·bits` falls, an 8x8 luma quadrant / the Intra_16x16 AC
+    / the chroma AC of a macroblock is left uncoded when that is
+    cheaper;
+  - constant-QP sessions code the IDR picture finer than the P
+    pictures (`i_qp_offset`, automatic by default).
+  Measured with `examples/rd_compare` (seven clips, QP 16..36,
+  24-picture GOPs, Bjontegaard delta-rate against a black-box encoder
+  at its medium preset without B pictures, both decodes
+  byte-identical): CABAC −3.4 % mean (was +78 %; +7.2 % on the worst
+  clip, was +220 %), CAVLC +4.9 % (was +67 %). The four cells of
+  issue #30 (QP 20, bytes at equal PSNR over the reference's):
+  mandelbrot CAVLC 1.35 → 1.12, CABAC 1.30 → 1.06; testsrc2 CAVLC
+  1.49 → 1.18, CABAC 1.51 → 1.07. Time per frame on one thread, same
+  clips: CAVLC 0.2x..0.8x of before, CABAC 0.2x..1.3x. Tables and
+  method in the README ("Encoder efficiency"). The pinned streams of
+  `integration_registry_bit_identity` are re-pinned.
+- 4:0:0 sessions (`Gray8`) use the same core (luma-only macroblock
+  syntax, High profile).
+- Shared core, second pass: the start vectors of a motion search
+  (predictor, neighbours', co-located, each scaled to the temporal
+  distance of the reference searched) are also evaluated at their
+  exact sub-sample positions after the refinement — a neighbour's
+  vector that predicts as well costs fewer bits than a freshly refined
+  one (BD-rate −1.2 points over the clip set, −3 on the pans); an inter
+  macroblock is also tried with no residual at all (−0.2); SATD runs
+  four rows at a time on a fixed-width row (the sub-sample refinement
+  was 45 % of the encode time, now 25 %) and the half-sample stage of
+  the default effort ranks by SAD.
+- Rate-controlled sessions give the IDR picture a quantiser step 5 QP
+  finer than the P pictures (`I_QP_ADVANTAGE` in the controller's
+  budget split), as the constant-QP sessions do.
+- Registry encoder options: `effort` (0 fastest, 1 default, 2
+  thorough), `refs` (1..=16, default 3), `i_qp_offset` (`auto` or
+  −12..=12). `SessionConfig::effort` / `refs` / `i_qp_offset`,
+  `EncoderConfig::effort`.
+- The registry encoder ignores option keys of a foreign namespace
+  (`mkv.*`, `mp4.*`, … — container track records a pipeline forwards)
+  and accepts its own as `h264.<key>`; unknown bare or `h264.` keys
+  are still an error.
+
+### Fixed
+
+- **`frame_num` of non-reference B pictures** (session / registry
+  encoder): they carried the preceding reference picture's
+  `frame_num`; §7.4.3 requires a different value (the exceptions
+  concern field pairs), i.e. that value plus one.
+- CABAC intra chroma prediction mode selection compared each candidate
+  predictor against the wrong source block (macroblock coordinates were
+  passed where sample coordinates are expected), so the mode was
+  effectively arbitrary: on `testsrc2` 448x256 at QP 20 an all-intra
+  CABAC stream coded chroma at 49.4 dB where the CAVLC stream reached
+  50.2 dB, and spent 18 % more bytes. The two entropy coders now pick
+  the same chroma mode (34 569 bytes at 50.21 / 50.19 dB U / V against
+  40 853 bytes at 49.44 / 49.34 dB before).
+
+### Added
+
+- `examples/rd_compare`: rate-distortion harness. Encodes a raw 4:2:0
+  clip over a QP list, checks that our decoder and a black-box decoder
+  reconstruct every stream identically, reports bytes / per-plane PSNR /
+  time, and with `--ref` the size ratio at equal PSNR and the
+  Bjontegaard delta-rate against a black-box encoder.
+
+### Added
+
+- `EncoderConfig::p_8x8` / `with_p_8x8` (default `true`): `false`
+  keeps P macroblocks to one motion vector.
+
+- P_8x8 in CABAC P pictures, at every chroma format (the CABAC P coder
+  knew P_Skip and P_L0_16x16 only): four P_L0_8x8 partitions with
+  per-partition §8.4.1.3 vector prediction, `mb_type` 3 / `sub_mb_type`
+  0 binarisation, the §9.3.3.1.1.7 `mvd` context sums taken per 4x4
+  block (within the macroblock and from its neighbours), per-quadrant
+  motion on the neighbour grid and in the deblocking strengths, 4x4 or
+  8x8 residual transform. The split is taken under the same thresholds
+  as the CAVLC path. Measured: the registry test content (80x64 with
+  block motion, QP 30, 7 P pictures) 3226 → 2751 bytes; 1080p
+  `testsrc2`, 12 frames, QP 26: 464 019 → 461 911 bytes at 46.55 →
+  46.56 dB. The pinned CABAC streams of
+  `integration_registry_bit_identity` are re-pinned (P / B access units
+  only).
+
+- Intra_16x16 macroblocks inside CAVLC P and B pictures at 4:0:0, 4:2:2
+  and 4:4:4 (`EncoderConfig::intra_in_inter`, on by default) — the
+  fallback was a 4:2:0-only mode choice. The I-slice Intra_16x16 coder,
+  which already handles every chroma layout, takes the Table 7-13 /
+  7-14 `mb_type` offset of the slice type; the trial's rollback
+  snapshots carry the format's chroma tile. `mb_qp_delta` of an
+  Intra_16x16 macroblock is now written from the QP chain at 4:2:2 /
+  4:4:4 as well (it was a literal 0 there).
+  `integration_intra_fallback_chroma_formats`: three formats x 4x4 /
+  8x8 transform x three QPs, intra macroblocks present in the P and the
+  B slice, bit-exact in our decoder and in a black-box decoder.
+
+- P_8x8 (four P_L0_8x8 partitions) in CAVLC P pictures at 4:0:0, 4:2:2
+  and 4:4:4 — until now a 4:2:0-only mode. The composite predictor
+  (per-partition luma, and chroma per §8.4.1.4 for the format) feeds
+  the residual / reconstruction / writer path the single-vector
+  macroblock uses, so the macroblock keeps the §7.3.5 choice of 4x4 or
+  8x8 transform; `write_p_16x16_or_8x8_mb_chroma` codes either shape in
+  front of the shared tail. `integration_p8x8_chroma_formats`: three
+  formats x 4x4 / 8x8 transform x three QPs, each stream carrying P_8x8
+  macroblocks, bit-exact in our decoder and in a black-box decoder.
+
+- Encoder threading under a caller-granted budget (serial by default).
+  `Encoder::set_execution_context` on the registry encoder,
+  `EncoderSession::set_threads` and `EncoderConfig::threads` /
+  `Encoder::set_threads` for the stateless picture encoders. Above one
+  thread, the motion search of every macroblock of a P / B picture
+  (16x16 and the 8x8 cells, both lists) runs ahead of the macroblock
+  loop on the budget's threads (`encoder::plan`: the searches depend
+  only on the source, the reference plane and the macroblock position),
+  and a constant-QP session codes the B pictures of a mini-GOP side by
+  side (they reference the two anchors only). Streams are
+  byte-identical at every budget (`integration_encoder_threads`: seven
+  option sets x 2 / 3 / 8 threads, plus the picture encoders).
+  `examples/encode_bench` takes `threads=N`.
+
 - Frame cropping in the encoder (§7.4.2.1.1): picture sizes that are
   not a whole number of macroblocks are coded on a padded grid (last
   column / row repeated; for field and MBAFF coding the last row of
@@ -67,12 +288,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The decoder no longer writes to standard error when it skips a slice (`h264 slice skipped: ...`) or fails to finish the last picture at flush. Both are still counted in `decode_error_count()`; a library leaves reporting to its caller.
+
+- Encoder motion search, same streams (MD5 of the output equal before /
+  after): each P / B picture filters its reference once into
+  half-sample planes (`encoder::halfpel`: the `b`, `h` and `j` samples
+  of §8.4.2.2.1 on a padded plane) and every sub-sample candidate of
+  every search reads its prediction from them — one plane, or the
+  rounded average of two — instead of interpolating a block per
+  candidate; and one walk over the integer candidates serves the 16x16
+  search and the four 8x8 cell searches of a macroblock (a candidate's
+  16x16 SAD is the sum of its four 8x8 SADs). 1080p, 6 frames, QP 26,
+  one thread, user CPU seconds: CAVLC 8.1 → 1.6, CABAC 3.7 → 1.0,
+  CABAC + 2 B-frames 10.2 → 3.0.
+
 - Registry encoder: grey input no longer produces a 4:2:0 stream with
   constant chroma planes (`Yuv420P*` out) but a 4:0:0 stream (`Gray*`
   out, High-family profile). `profile=baseline` / `main` keep the
   earlier 4:2:0 carriage for `Gray8`.
 
 ### Fixed
+
+- Explicit weighted prediction at a bit depth above 8: the offsets
+  (`luma_offset_l0` / `chroma_offset_l0` and their list 1 counterparts)
+  are coded in 8-bit units, and §8.4.2.3.2 (equations 8-449 to 8-451)
+  scales them by `1 << (BitDepth - 8)` before adding them to samples.
+  They were added unscaled, so High 10, High 4:2:2 and High 4:4:4
+  streams with explicit weighted prediction decoded wrong with no
+  error reported. Offsets of 8-bit streams are unchanged.
+- A sequence parameter set re-sent mid-sequence with another picture size, chroma format or bit depth no longer takes effect at a non-IDR picture. §7.4.1.2.1 changes the active SPS only at an IDR access unit; the decoder replaced it at once, so the next P picture decoded at the new geometry against references of the old (a 160x96 P picture predicted from a 128x96 IDR picture). The geometry of the coded video sequence (set by its IDR picture, or by the stream's first picture when it does not open on one) is now kept, and a non-IDR picture whose SPS gives another is refused and counted as a skipped slice.
+
+- CABAC B pictures, encoder-side deblocking of 16x16 macroblocks: the
+  §8.7.2.1 motion record of B_L1_16x16, B_Bi_16x16 and coded
+  B_Direct_16x16 macroblocks named list 0 only (list 1's vector and
+  reference were left out, and a list-1-only macroblock was recorded as
+  a zero-vector list-0 one), so an edge between two such macroblocks
+  could get another filter strength than a decoder derives and the
+  `EncodedB` reconstruction differ from the decoded picture by ±1..2 on
+  the two rows / columns at that edge. B pictures are not references
+  here, so no stream was affected. The record now carries the lists and
+  vectors actually used (caught by `cabac_pic_custom_gop_bit_exact`
+  once the P anchor's motion became finer).
+
+- CABAC B mode decision: a panic (`unreachable!`) when the all-direct
+  B_8x8 candidate won the 16x16 comparison — reachable once the
+  co-located picture carries per-8x8 motion, which the CABAC P coder
+  could not produce before P_8x8. The partition comparison now takes
+  that candidate's SAD (`cabac_b_after_p8x8_anchor`, four chroma
+  formats, bit-exact in both decoders).
 
 - 8x8 transform quality (every encoder path with `transform_8x8`): the
   forward 8x8 quantiser used one multiplier per normAdjust8x8 entry and

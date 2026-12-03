@@ -401,8 +401,8 @@ pub struct H264CodecDecoder {
     #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
     pub last_slice: Option<SliceHeader>,
     /// Count of per-slice / per-picture reconstruction errors that were
-    /// swallowed to keep the stream alive (the `h264 slice skipped: …`
-    /// paths). Zero means every slice fed so far decoded cleanly; any
+    /// swallowed to keep the stream alive (skipped
+    /// slices and a final picture that failed to finish). Zero means every slice fed so far decoded cleanly; any
     /// frame emitted while this is non-zero may be partial/concealed
     /// output. Diagnostic only — see [`Self::decode_error_count`].
     decode_errors: u64,
@@ -480,6 +480,13 @@ pub struct H264CodecDecoder {
     invalid_gap_keys: HashSet<u32>,
     /// The next frame id for [`Recovery::select_output`].
     next_output_id: u32,
+    /// §7.4.1.2.1 — the picture geometry of the SPS active for the current
+    /// coded video sequence (width and frame height in macroblocks, chroma
+    /// format, luma and chroma bit depth), set by its IDR picture (or by the
+    /// stream's first picture when it does not open on one). A non-IDR
+    /// picture whose SPS gives another is refused: the active SPS changes
+    /// only at an IDR access unit. Reset with the decoder.
+    sequence_geometry: Option<(u32, u32, u32, u32, u32)>,
 
     /// §7.4.1.2 / §7.4.1.2.4 — picture currently being assembled across
     /// one-or-more slice NAL units. `None` means no slice of the current
@@ -578,6 +585,7 @@ impl H264CodecDecoder {
             non_gray: false,
             invalid_gap_keys: HashSet::new(),
             next_output_id: 0,
+            sequence_geometry: None,
             in_progress: None,
             pending_field: None,
             scp: None,
@@ -845,8 +853,8 @@ impl H264CodecDecoder {
     }
 
     /// Number of per-slice / per-picture reconstruction errors that were
-    /// swallowed so the stream could keep decoding (the paths that log
-    /// `h264 slice skipped: …`). Zero means every slice fed so far
+    /// swallowed so the stream could keep decoding (skipped
+    /// slices; nothing is printed, reporting is left to the caller). Zero means every slice fed so far
     /// decoded cleanly; when non-zero, frames produced by this decoder
     /// instance may be partial (missing slices) rather than a faithful
     /// reconstruction. Resets with [`Decoder::reset`].
@@ -1350,6 +1358,29 @@ impl H264CodecDecoder {
             // Finalize whatever was in progress before starting the new
             // picture with this slice.
             self.finalize_in_progress_picture()?;
+
+            // §7.4.1.2.1 — the SPS active for a coded video sequence changes
+            // only at an IDR access unit, so a re-sent SPS of another picture
+            // size, chroma format or bit depth takes effect at the next IDR
+            // picture. A non-IDR picture naming it would decode at the new
+            // geometry against references of the old: refuse it.
+            if matches!(nal_unit_type, 1 | 5) {
+                let geometry = (
+                    sps.pic_width_in_mbs(),
+                    sps.pic_height_in_mbs(false),
+                    sps.chroma_array_type(),
+                    sps.bit_depth_luma_minus8,
+                    sps.bit_depth_chroma_minus8,
+                );
+                match self.sequence_geometry {
+                    Some(active) if !is_idr && active != geometry => {
+                        return Err(Error::invalid(
+                            "h264 slice: a non-IDR picture's SPS gives another picture size, chroma format or bit depth than its coded video sequence's (§7.4.1.2.1: a new one takes effect at an IDR picture)",
+                        ));
+                    }
+                    _ => self.sequence_geometry = Some(geometry),
+                }
+            }
 
             // Frame threading — reconstruct this picture's samples on
             // the pool when it qualifies; otherwise the serial path
@@ -3347,7 +3378,7 @@ fn output_dpb_sizing(sps: &Sps) -> (u32, u32) {
 /// Unknown `level_idc` values fall through to the lowest bucket
 /// (MaxDpbMbs = 396) to minimise over-allocation while still
 /// permitting at least one reference picture.
-fn max_dpb_mbs_for_level(level_idc: u8, constraint_set3_flag: bool) -> u32 {
+pub(crate) fn max_dpb_mbs_for_level(level_idc: u8, constraint_set3_flag: bool) -> u32 {
     match level_idc {
         9 => 396,  // Level 1b (Baseline / Constrained Baseline shorthand)
         10 => 396, // level 1
@@ -3621,9 +3652,10 @@ impl H264CodecDecoder {
     }
 
     fn handle_event_logged(&mut self, ev: Event) {
-        if let Err(e) = self.handle_event(ev) {
+        // Counted for decode_error_count() rather than printed: a library
+        // leaves reporting to its caller.
+        if self.handle_event(ev).is_err() {
             self.decode_errors += 1;
-            eprintln!("h264 slice skipped: {e}");
         }
         self.pending_sd = None;
     }
@@ -3884,9 +3916,8 @@ impl H264CodecDecoder {
         self.flush_pending_dp_slice()?;
         // §7.4.1.2 — close any picture we've been assembling so it reaches
         // the DPB + output queue before the caller drains at EOF.
-        if let Err(e) = self.finalize_in_progress_picture() {
+        if self.finalize_in_progress_picture().is_err() {
             self.decode_errors += 1;
-            eprintln!("h264 flush: final picture skipped: {e}");
         }
         // §C.4.4 — a trailing unpaired PAFF field at EOF can never gain a
         // complementary partner; emit it as a standalone half-height
@@ -3936,6 +3967,7 @@ impl H264CodecDecoder {
         self.ff_prev_frame_num = -1;
         self.non_gray = false;
         self.invalid_gap_keys.clear();
+        self.sequence_geometry = None;
         // Drop any picture currently being assembled — reset implies we
         // discard in-flight state, not deliver it.
         self.in_progress = None;
