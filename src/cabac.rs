@@ -299,6 +299,7 @@ pub struct CabacDecoder<'a> {
     /// Running count of bins decoded (decision + bypass + terminate).
     /// Used only for debug instrumentation, never affects decoding.
     bin_count: u64,
+    trace: bool,
 }
 
 /// Lookahead bits each engine operation may take into `codIOffset`
@@ -332,6 +333,7 @@ impl<'a> CabacDecoder<'a> {
             padding: 0,
             reader,
             bin_count: 0,
+            trace: bin_trace_enabled(),
         };
         dec.refill();
         Ok(dec)
@@ -441,13 +443,12 @@ impl<'a> CabacDecoder<'a> {
     ///       binVal      = valMPS
     ///       pStateIdx   = transIdxMPS[pStateIdx]
     ///   RenormD()
-    #[inline]
+    #[inline(always)]
     pub fn decode_decision(&mut self, ctx: &mut CtxState) -> CabacResult<u8> {
         if self.pending < MIN_LOOKAHEAD {
             self.refill();
         }
-        let trace = bin_trace_enabled();
-        let pre = if trace {
+        let pre = if self.trace {
             (ctx.state_idx, ctx.val_mps, self.cod_i_range, self.offset())
         } else {
             (0, 0, 0, 0)
@@ -455,30 +456,24 @@ impl<'a> CabacDecoder<'a> {
 
         // §9.3.3.2.1 equations (9-25) / (9-26).
         let q_idx = ((self.cod_i_range >> 6) & 0b11) as usize;
-        let cod_i_range_lps = RANGE_TAB_LPS[ctx.state_idx as usize][q_idx] as u32;
-        self.cod_i_range -= cod_i_range_lps;
+        let state = ctx.state_idx as usize;
+        let lps = u32::from(RANGE_TAB_LPS[state][q_idx]);
+        let mps = self.cod_i_range - lps;
+        let split = u64::from(mps) << self.pending;
+        let rare = self.value >= split;
+        let bin_val = ctx.val_mps ^ u8::from(rare);
+        ctx.val_mps ^= u8::from(rare && state == 0);
+        ctx.state_idx = if rare { TRANS_IDX_LPS[state] } else { TRANS_IDX_MPS[state] };
+        self.value -= if rare { split } else { 0 };
 
-        let scaled = self.scaled_range();
-        let bin_val: u8;
-        if self.value >= scaled {
-            // LPS path.
-            bin_val = 1 - ctx.val_mps;
-            self.value -= scaled;
-            self.cod_i_range = cod_i_range_lps;
-            // §9.3.3.2.1.1 equation (9-27).
-            if ctx.state_idx == 0 {
-                ctx.val_mps = 1 - ctx.val_mps;
-            }
-            ctx.state_idx = TRANS_IDX_LPS[ctx.state_idx as usize];
-        } else {
-            // MPS path.
-            bin_val = ctx.val_mps;
-            ctx.state_idx = TRANS_IDX_MPS[ctx.state_idx as usize];
-        }
-
-        self.renorm_d()?;
+        // Both possible widths are in 2..=508. The common no-shift
+        // case already has bit 8 set; it needs no separate branch.
+        let width = if rare { lps } else { mps };
+        let shift = width.leading_zeros() - 23;
+        self.cod_i_range = width << shift;
+        self.take_bits(shift)?;
         self.bin_count = self.bin_count.wrapping_add(1);
-        if trace {
+        if self.trace {
             self.trace_decision(pre, bin_val, ctx);
         }
         Ok(bin_val)
@@ -513,7 +508,7 @@ impl<'a> CabacDecoder<'a> {
     ///       codIOffset -= codIRange
     ///   else:
     ///       binVal = 0
-    #[inline]
+    #[inline(always)]
     pub fn decode_bypass(&mut self) -> CabacResult<u8> {
         if self.pending < MIN_LOOKAHEAD {
             self.refill();
@@ -521,25 +516,28 @@ impl<'a> CabacDecoder<'a> {
         let pre = (self.cod_i_range, self.offset());
         self.take_bits(1)?;
         let scaled = self.scaled_range();
-        let bin = if self.value >= scaled {
-            self.value -= scaled;
-            1
-        } else {
-            0
-        };
+        let high = self.value >= scaled;
+        self.value -= if high { scaled } else { 0 };
+        let bin = u8::from(high);
         self.bin_count = self.bin_count.wrapping_add(1);
-        if bin_trace_enabled() {
-            eprintln!(
-                "[BIN {:>8}] BP pre_range={:>4} pre_offset={:>4} bin={} post_range={:>4} post_offset={:>4}",
-                self.bin_count,
-                pre.0,
-                pre.1,
-                bin,
-                self.cod_i_range,
-                self.offset(),
-            );
+        if self.trace {
+            self.trace_bypass(pre, bin);
         }
         Ok(bin)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn trace_bypass(&self, pre: (u32, u32), bin: u8) {
+        eprintln!(
+            "[BIN {:>8}] BP pre_range={:>4} pre_offset={:>4} bin={} post_range={:>4} post_offset={:>4}",
+            self.bin_count,
+            pre.0,
+            pre.1,
+            bin,
+            self.cod_i_range,
+            self.offset(),
+        );
     }
 
     /// §9.3.3.2.4 — DecodeTerminate. Special path for `end_of_slice_flag`
@@ -568,7 +566,7 @@ impl<'a> CabacDecoder<'a> {
             0
         };
         self.bin_count = self.bin_count.wrapping_add(1);
-        if bin_trace_enabled() {
+        if self.trace {
             eprintln!(
                 "[BIN {:>8}] TT pre_range={:>4} pre_offset={:>4} bin={} post_range={:>4} post_offset={:>4}",
                 self.bin_count,
@@ -762,6 +760,39 @@ mod tests {
     //
     // Each case hand-walks the flowchart from a known initial state.
     // -----------------------------------------------------------------
+
+    #[test]
+    fn decision_boundaries_match_the_bitwise_state_machine() {
+        for range in [256, 319, 320, 383, 384, 447, 448, 510] {
+            for state in 0..64 {
+                let lps = u32::from(RANGE_TAB_LPS[state][((range >> 6) & 3) as usize]);
+                let split = range - lps;
+                for offset in [0, split - 1, split, range - 1] {
+                    for val_mps in [0, 1] {
+                        let mut dec = CabacDecoder::new(BitReader::new(&[0, 0x59, 0xb2])).unwrap();
+                        dec.set_state(range, offset);
+                        let mut ctx = CtxState { state_idx: state as u8, val_mps };
+                        let (mut width, mut value, next, bin) = if offset < split {
+                            (split, offset, TRANS_IDX_MPS[state], val_mps)
+                        } else {
+                            (lps, offset - split, TRANS_IDX_LPS[state], 1 - val_mps)
+                        };
+                        let mut n = 0;
+                        while width < 256 {
+                            width *= 2;
+                            value = value * 2 + ((0x59 >> (6 - n)) & 1);
+                            n += 1;
+                        }
+                        assert_eq!(dec.decode_decision(&mut ctx).unwrap(), bin);
+                        assert_eq!(ctx.state_idx, next);
+                        assert_eq!(ctx.val_mps, if state == 0 { bin } else { val_mps });
+                        assert_eq!((dec.cod_i_range(), dec.cod_i_offset()), (width, value));
+                        assert_eq!(dec.position(), (1 + (1 + n) / 8, ((1 + n) % 8) as u8));
+                    }
+                }
+            }
+        }
+    }
 
     /// First call: state_idx=0, val_mps=0, codIRange=510, codIOffset=0.
     ///   qCodIRangeIdx = (510>>6)&3 = 7&3 = 3

@@ -122,25 +122,21 @@ impl<'a> BitReader<'a> {
         if bits == 0 {
             return Ok(0);
         }
-        if bits <= 25 {
-            // The bits sit in the four bytes from `byte_pos` (bit_pos
-            // + bits <= 32); bytes past the end read as zero and are
-            // never part of the result.
-            let mut word = 0u32;
-            for k in 0..4 {
-                word = (word << 8) | *self.data.get(self.byte_pos + k).unwrap_or(&0) as u32;
-            }
-            let value = (word << self.bit_pos) >> (32 - bits);
-            let pos = self.bit_pos as u32 + bits;
-            self.byte_pos += (pos / 8) as usize;
-            self.bit_pos = (pos % 8) as u8;
-            return Ok(value);
-        }
-        let mut value: u32 = 0;
-        for _ in 0..bits {
-            value = (value << 1) | self.read_bit_unchecked() as u32;
-        }
-        Ok(value)
+        // A CABAC refill reads 32 bits at a non-byte-aligned position.
+        // Load the window once instead of advancing the cursor bit by bit.
+        let rest = &self.data[self.byte_pos..];
+        let word = if let Some(chunk) = rest.first_chunk::<8>() {
+            u64::from_be_bytes(*chunk)
+        } else {
+            let mut tail = [0; 8];
+            tail[..rest.len()].copy_from_slice(rest);
+            u64::from_be_bytes(tail)
+        };
+        let value = (word << self.bit_pos) >> (64 - bits);
+        let pos = u32::from(self.bit_pos) + bits;
+        self.byte_pos += (pos / 8) as usize;
+        self.bit_pos = (pos % 8) as u8;
+        Ok(value as u32)
     }
 
     /// §7.2 `i(n)`. Two's complement, `n` ≤ 32.
@@ -286,6 +282,31 @@ mod tests {
     fn u_full_32_bits() {
         let mut r = BitReader::new(&[0x12, 0x34, 0x56, 0x78]);
         assert_eq!(r.u(32).unwrap(), 0x1234_5678);
+    }
+
+    #[test]
+    fn unaligned_windows_match_single_bits_including_the_last_byte() {
+        let data = [0xb2, 0x65, 0xda, 0x18, 0x7c, 0xa9, 0xfe, 0x11, 0x80];
+        for len in 1..=data.len() {
+            for skip in 0..8 {
+                for width in 1..=32 {
+                    let mut r = BitReader::new(&data[..len]);
+                    r.u(skip).unwrap();
+                    let mut bits = BitReader::new(&data[..len]);
+                    for _ in 0..skip {
+                        bits.read_bit_unchecked();
+                    }
+                    if bits.bits_remaining() < width as usize {
+                        assert_eq!(r.u(width), Err(BitError::Eof));
+                    } else {
+                        let expected = (0..width)
+                            .fold(0, |v, _| (v << 1) | u32::from(bits.read_bit_unchecked()));
+                        assert_eq!(r.u(width), Ok(expected));
+                    }
+                    assert_eq!(r.position(), bits.position());
+                }
+            }
+        }
     }
 
     #[test]
