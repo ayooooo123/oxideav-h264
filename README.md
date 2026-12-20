@@ -1127,7 +1127,7 @@ a scope fence.
 
 ## License
 
-MIT — see `LICENSE` — except `src/recovery.rs`, a port of FFmpeg 2da55bf's
-choice of the pictures to output (h264_slice.c, h264_refs.c, h264dec.c),
-which is LGPL-2.1-or-later — see `LICENSE-LGPL`. The crate as a whole is
-`MIT AND LGPL-2.1-or-later`.
+MIT — see `LICENSE` — except `src/recovery.rs`, which remains
+LGPL-2.1-or-later — see `LICENSE-LGPL`. The crate as a whole is
+`MIT AND LGPL-2.1-or-later`. The original notices for the former
+FFmpeg 2da55bf port remain in `src/recovery.rs`.

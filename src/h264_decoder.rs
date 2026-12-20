@@ -61,7 +61,7 @@ use crate::mb_grid::MbGrid;
 use crate::out_shape::{OutShape, ShapeTraits};
 use crate::picture::Picture;
 use crate::poc::{derive_poc, PocResult, PocSlice, PocSps, PocState};
-use crate::recovery::{MarkedPicture, Recovery};
+use crate::recovery::Recovery;
 use crate::ref_list::{self, DpbEntry, MmcoOp as RefMmcoOp, PicStructure, RefMarking, RplmOp};
 use crate::ref_store::{RefPicProvider, RefPicStore};
 use crate::sample_plane::{Samples, SamplesRef};
@@ -81,10 +81,7 @@ enum OutPic {
 struct OutputPicture {
     frame: OutPic,
     shape: OutShape,
-    recovered: u8,
-    /// The frame's id in [`Recovery::select_output`]; `None` for a frame
-    /// FFmpeg's `delayed_pic` never held (a lone field).
-    id: Option<u32>,
+    entry: bool,
 }
 
 /// The inputs of one §7.3.4 slice-data parse.
@@ -225,19 +222,12 @@ struct PictureInProgress {
     /// Frame threading — `Some` when the picture's samples are
     /// reconstructed on the worker pool.
     ft: Option<FtPicture>,
-    /// `crate::recovery::RECOVERED_*` bits of the picture.
-    recovered: u8,
-    /// The first slice of the frame (for a second field, of its first
-    /// field) is an I slice / a B slice: FFmpeg's `pict_type`.
-    frame_intra: bool,
-    frame_b: bool,
+    /// First picture eligible for display after random access (§D.2.8).
+    entry: bool,
     /// FFmpeg's `gray` for the picture, as its latest slice decided
     /// (h264_slice.c `h264_slice_init`): false for an I slice, else
     /// whether a reference the slice's lists hold is gray.
     gray: bool,
-    /// Id of the frame in [`Recovery::select_output`]: given at a frame
-    /// or a pair's second field, `None` for a first field.
-    output_id: Option<u32>,
 }
 
 /// §C.4.4 — a decoded PAFF field awaiting its complementary field so the
@@ -263,16 +253,7 @@ struct PendingField {
     crop: FrameCropMargins,
     /// Output metadata of the field's SPS, retained through pairing.
     traits: ShapeTraits,
-    /// `crate::recovery::RECOVERED_*` bits of the field; a pair's frame
-    /// carries the union of its two fields'.
-    recovered: u8,
-    /// The field's first slice is an I slice / a B slice.
-    frame_intra: bool,
-    frame_b: bool,
-    /// The field is an IDR picture (FFmpeg's key frame flag).
-    idr: bool,
-    /// See [`PictureInProgress::output_id`].
-    output_id: Option<u32>,
+    entry: bool,
 }
 
 /// §8.1 — separate-colour-plane decode state (round 448). When the
@@ -313,16 +294,8 @@ impl ScpState {
 
 /// Registry factory — called by the codec registry when a container
 /// wants a decoder for H.264.
-///
-/// Codec option `video_delay`: the reorder depth the demuxer measured
-/// while probing (FFmpeg's `codecpar->video_delay`, which its decoder
-/// starts from as `has_b_frames`); it decides which pictures after an
-/// unmarked random access point count as recovered.
 pub fn make_decoder(params: &CodecParameters) -> Result<Box<dyn Decoder>> {
     let mut dec = H264CodecDecoder::new(params.codec_id.clone());
-    if let Some(delay) = params.options.get("video_delay").and_then(|v| v.parse::<u32>().ok()) {
-        dec.recovery.set_container_reorder_depth(delay);
-    }
     if !params.extradata.is_empty() {
         dec.consume_extradata(&params.extradata)?;
     }
@@ -424,12 +397,8 @@ pub struct H264CodecDecoder {
     /// Also used to carry the `flush()` drain at EOF. Only pictures the
     /// recovery gate ([`Self::release`]) passes get here.
     ready: VecDeque<OutputPicture>,
-    /// Which pictures FFmpeg's decoder outputs (IDR, recovery point,
-    /// unmarked random access point).
+    /// Presentation starts in the DPB's output order, not decode order.
     recovery: Recovery,
-    /// The coded geometry of the last picture's SPS (see
-    /// [`SpsGeometry`]); a change reinitialises FFmpeg's decoder.
-    last_geometry: Option<SpsGeometry>,
     /// Packet-level pts passed on the most recent `send_packet`. We
     /// stamp the first frame produced from that packet with it.
     pending_pts: Option<i64>,
@@ -478,8 +447,6 @@ pub struct H264CodecDecoder {
     /// the SPS does not allow frame_num gaps); see
     /// [`Self::prune_invalid_gaps`].
     invalid_gap_keys: HashSet<u32>,
-    /// The next frame id for [`Recovery::select_output`].
-    next_output_id: u32,
     /// §7.4.1.2.1 — the picture geometry of the SPS active for the current
     /// coded video sequence (width and frame height in macroblocks, chroma
     /// format, luma and chroma bit depth), set by its IDR picture (or by the
@@ -571,7 +538,6 @@ impl H264CodecDecoder {
             output_dpb: DpbOutput::<OutputPicture>::new(16, 16),
             ready: VecDeque::new(),
             recovery: Recovery::default(),
-            last_geometry: None,
             pending_pts: None,
             pending_dp: None,
             pending_time_base: TimeBase::new(1, 1),
@@ -584,7 +550,6 @@ impl H264CodecDecoder {
             ff_prev_frame_num: -1,
             non_gray: false,
             invalid_gap_keys: HashSet::new(),
-            next_output_id: 0,
             sequence_geometry: None,
             in_progress: None,
             pending_field: None,
@@ -886,19 +851,6 @@ impl H264CodecDecoder {
         self.ref_store.stored_count()
     }
 
-    /// FFmpeg's `first_field`: the last picture decoded is a field whose
-    /// complementary field has not arrived yet.
-    fn awaiting_second_field(&self) -> bool {
-        match &self.in_progress {
-            Some(p) if p.first_header.field_pic_flag => !self.pending_field.as_ref().is_some_and(|f| {
-                f.is_bottom != p.first_header.bottom_field_flag && f.frame_num == p.first_header.frame_num
-            }),
-            Some(_) => false,
-            None => self.pending_field.is_some(),
-        }
-    }
-
-
     /// Handle a single emitted driver event.
     fn handle_event(&mut self, ev: Event) -> Result<()> {
         // §7.4.1.2.3 — the partitions of a data-partitioned slice are
@@ -919,9 +871,6 @@ impl H264CodecDecoder {
                 sps,
             } => {
                 self.last_slice = Some(header.clone());
-                if nal_unit_type == 5 {
-                    self.recovery.idr_slice();
-                }
                 // §8.1 — a coded slice of a separate-colour-plane
                 // stream routes to the monochrome sub-decoder of its
                 // §7.4.3 colour_plane_id (unless THIS instance already
@@ -1035,14 +984,14 @@ impl H264CodecDecoder {
                 Ok(())
             }
             // §D.2.8 — a recovery point names the frame from which the
-            // output is correct; FFmpeg withholds the pictures before it.
+            // output is correct, even if the SEI arrived in an earlier packet.
             Event::Sei(messages) => {
                 for message in messages.iter().filter(|m| m.payload_type == 6) {
                     if let Ok(point) = crate::sei::parse_recovery_point(&message.payload) {
-                        self.recovery.recovery_point_sei(point.recovery_frame_cnt);
+                        self.recovery.announce(point.recovery_frame_cnt);
                         if let Some(scp) = self.scp.as_mut() {
                             for sub in scp.subs.iter_mut() {
-                                sub.recovery.recovery_point_sei(point.recovery_frame_cnt);
+                                sub.recovery.announce(point.recovery_frame_cnt);
                             }
                         }
                     }
@@ -1098,13 +1047,12 @@ impl H264CodecDecoder {
                 header.colour_plane_id
             )));
         }
-        let recovery = &self.recovery;
+        let recovery = self.recovery;
         let scp = self.scp.get_or_insert_with(|| {
             let mut scp = Box::new(ScpState::new(&self.codec_id));
-            // The planes inherit recovery state (e.g. a recovery-point
-            // SEI), not the original decoder's per-picture records.
+            // A recovery SEI preceding the first plane applies to all three.
             for sub in scp.subs.iter_mut() {
-                sub.recovery = recovery.for_new_decoder();
+                sub.recovery = recovery;
             }
             scp
         });
@@ -1165,13 +1113,11 @@ impl H264CodecDecoder {
             // of identical geometry (all three planes share the SPS).
             planes.extend(cb.planes);
             planes.extend(cr.planes);
-            // The plane decoders already withheld what FFmpeg would not
-            // output, so the merged frame goes straight out.
+            // Each plane has already passed its presentation gate.
             self.ready.push_back(OutputPicture {
                 frame: OutPic::Ready(VideoFrame { pts: y.pts, planes }),
                 shape: y_shape.merged_planes(),
-                recovered: 0,
-                id: None,
+                entry: false,
             });
         }
         // Anti-OOM guard for NON-conforming streams: §7.4.1.2 requires
@@ -1452,66 +1398,13 @@ impl H264CodecDecoder {
             let poc = derive_poc(&poc_sps, &poc_slice, &mut self.poc_state)
                 .map_err(|e| Error::invalid(format!("h264 POC: {e:?}")))?;
 
-            // FFmpeg reinitialises when a new SPS changes the coded
-            // geometry (h264_slice.c:1097-1108, 1167-1169), forgetting
-            // what had recovered.
-            let geometry = SpsGeometry::of(&sps);
-            if self.last_geometry.as_ref().is_some_and(|g| *g != geometry) {
-                self.recovery.flush_change();
-            }
-            self.last_geometry = Some(geometry);
-            // A complementary second field belongs to the frame its first
-            // field opened, whose first slice sets FFmpeg's pict_type.
-            let first_field = self.pending_field.as_ref().filter(|f| {
-                header.field_pic_flag
-                    && f.is_bottom != header.bottom_field_flag
-                    && f.frame_num == header.frame_num
-            });
-            let (frame_intra, frame_b) = match first_field {
-                Some(f) => (f.frame_intra, f.frame_b),
-                None => (
-                    header.slice_type == SliceType::I,
-                    header.slice_type == SliceType::B,
-                ),
-            };
-            let num_reorder_frames = sps
-                .vui
-                .as_ref()
-                .and_then(|v| v.bitstream_restriction.as_ref())
-                .map(|b| b.max_num_reorder_frames);
-            self.recovery.field_start(num_reorder_frames);
-            let recovered = self.recovery.picture_start(
+            let entry = self.recovery.entry(
                 header.frame_num,
                 sps.log2_max_frame_num_minus4 + 4,
-                matches!(header.slice_type, SliceType::I | SliceType::SI),
                 is_idr,
+                matches!(header.slice_type, SliceType::I | SliceType::SI),
                 is_reference,
             );
-            // FFmpeg estimates the reorder depth once per frame: at a
-            // frame, or at a pair's second field with the pair's POC.
-            let frame_poc = match first_field {
-                Some(f) => Some(f.field_poc.min(poc.pic_order_cnt)),
-                None if header.field_pic_flag => None,
-                None => Some(poc.pic_order_cnt),
-            };
-            // FFmpeg's h264_select_output_frame runs there too, deciding
-            // which waiting frame it takes out for output.
-            let output_id = frame_poc.map(|frame_poc| {
-                let invalid_poc =
-                    self.recovery
-                        .frame_output_order(frame_poc, frame_b, num_reorder_frames);
-                let id = self.next_output_id;
-                self.next_output_id = id.wrapping_add(1);
-                let (key, first_flags) = first_field.map_or((false, 0), |f| (f.idr, f.recovered));
-                self.recovery.select_output(
-                    id,
-                    frame_poc,
-                    is_idr || key,
-                    invalid_poc,
-                    recovered | first_flags,
-                );
-                id
-            });
 
             // §7.4.2.1.1 eq. (7-26) — a PAFF field picture
             // (`field_pic_flag == 1`) is decoded as a half-height picture
@@ -1565,11 +1458,8 @@ impl H264CodecDecoder {
                 pps: pps.clone(),
                 any_slice_succeeded: false,
                 ft: use_ft.then(FtPicture::default),
-                recovered,
-                frame_intra,
-                frame_b,
+                entry,
                 gray: false,
-                output_id,
             });
         }
 
@@ -2333,7 +2223,6 @@ impl H264CodecDecoder {
         // fuzz oracle on `crash-2ad9589f…` (3 non-IDR slices, all
         // fail "CABAC read past end of bitstream").
         if !in_progress.any_slice_succeeded {
-            self.recovery.retire(in_progress.output_id);
             return Ok(());
         }
         // §7.4.2.1 / Annex A — a coded picture must cover every
@@ -2355,7 +2244,6 @@ impl H264CodecDecoder {
         // slice — total coverage ≪ PicSizeInMbs, leaving most of the
         // luma + chroma planes zero on output.
         if in_progress.grid.info.iter().any(|m| !m.available) {
-            self.recovery.retire(in_progress.output_id);
             return Ok(());
         }
         let PictureInProgress {
@@ -2378,11 +2266,8 @@ impl H264CodecDecoder {
             pps,
             any_slice_succeeded: _,
             ft,
-            mut recovered,
-            frame_intra,
-            frame_b,
+            entry,
             gray,
-            output_id,
         } = in_progress;
 
         // §8.4.1.2.3 temporal direct needs the colocated block's MVs
@@ -2511,20 +2396,6 @@ impl H264CodecDecoder {
             let adaptive_ops_vec: Option<Vec<RefMmcoOp>> = marking
                 .and_then(|m| m.adaptive_marking.as_ref())
                 .map(|ops| ops.iter().map(slice_mmco_to_ref_mmco).collect());
-            // FFmpeg's marking fails, and skips the heuristic below, when
-            // an MMCO names a short-term picture it does not hold.
-            let mut marking_failed = !is_idr
-                && adaptive_ops_vec.as_deref().is_some_and(|ops| {
-                    crate::recovery::mmco_target_missing(
-                        &self.dpb_entries,
-                        ops,
-                        first_header.field_pic_flag,
-                        first_header.bottom_field_flag,
-                        first_header.frame_num,
-                        sps.log2_max_frame_num_minus4 + 4,
-                    )
-                });
-
             mmco5_triggered = ref_list::perform_marking(
                 &mut self.dpb_entries,
                 &mut current_entry,
@@ -2587,39 +2458,6 @@ impl H264CodecDecoder {
             // session — unbounded growth, surfaced by the 2026-07-25
             // scheduled-fuzz OOM triage).
             self.prune_ref_store();
-
-            // FFmpeg's heuristic for an unmarked random access point
-            // runs after every reference picture's marking that did not
-            // fail (MMCO target missing, or more references than the
-            // SPS allows), and MMCO 5 forgets its POC history
-            // (h264_refs.c:729-730, 784-799, 815-826).
-            if mmco5_triggered {
-                self.recovery.mmco5(output_id);
-            }
-            let short_refs = ref_list::count_ref_units(&self.dpb_entries, RefMarking::ShortTerm);
-            let long_refs = ref_list::count_ref_units(&self.dpb_entries, RefMarking::LongTerm);
-            marking_failed |= short_refs + long_refs > sps.max_num_ref_frames.max(1) as usize;
-            if !marking_failed {
-                let pps_ref_count = (0..256).filter_map(|id| self.driver.pps(id)).fold([0, 0], |[l0, l1], p| {
-                    [
-                        l0.max(p.num_ref_idx_l0_default_active_minus1.saturating_add(1)),
-                        l1.max(p.num_ref_idx_l1_default_active_minus1.saturating_add(1)),
-                    ]
-                });
-                recovered |= self.recovery.marked(&MarkedPicture {
-                    short_refs,
-                    long_refs,
-                    pps_ref_count,
-                    field: first_header.field_pic_flag,
-                    intra: frame_intra,
-                });
-            }
-        }
-        if let Some(id) = output_id {
-            self.recovery.add_flags(id, recovered);
-        }
-
-        if is_reference {
             self.prev_had_mmco5 = mmco5_triggered;
             // §8.2.1.1 — prevPicOrderCntLsb after an MMCO-5 picture is
             // the post-reset TopFieldOrderCnt (§8.2.1 NOTE 1 subtracts
@@ -2713,11 +2551,7 @@ impl H264CodecDecoder {
                 pts,
                 crop: sps.frame_crop_margins(),
                 traits,
-                recovered,
-                frame_intra,
-                frame_b,
-                idr: is_idr,
-                output_id,
+                entry,
             });
             return Ok(());
         }
@@ -2733,8 +2567,7 @@ impl H264CodecDecoder {
             picture: OutputPicture {
                 frame: out,
                 shape: OutShape::of_sps(&sps, self.scp_plane_mode),
-                recovered,
-                id: output_id,
+                entry,
             },
             pic_order_cnt: output_poc,
             frame_num: first_header.frame_num,
@@ -2760,12 +2593,6 @@ impl H264CodecDecoder {
             // means the first field was unpaired — emit it on its own and
             // start a fresh pending pair with the current field.
             if prev.is_bottom != field.is_bottom && prev.frame_num == field.frame_num {
-                let id = field.output_id.or(prev.output_id);
-                // An IDR/MMCO-5 drain can leave a pending field with an
-                // ID of its own. Only the selected pair ID survives.
-                if prev.output_id.is_some() && prev.output_id != id {
-                    self.recovery.retire(prev.output_id);
-                }
                 let (top, bottom) = if prev.is_bottom {
                     (&field.pic, &prev.pic)
                 } else {
@@ -2781,10 +2608,7 @@ impl H264CodecDecoder {
                     picture: OutputPicture {
                         frame: OutPic::Ready(frame),
                         shape: field.traits.shape(width, height, FrameCropMargins::default()),
-                        // FFmpeg's flags belong to the frame both fields
-                        // decode into.
-                        recovered: prev.recovered | field.recovered,
-                        id,
+                        entry: prev.entry || field.entry,
                     },
                     pic_order_cnt: frame_poc,
                     frame_num: field.frame_num,
@@ -2813,8 +2637,7 @@ impl H264CodecDecoder {
             picture: OutputPicture {
                 frame: OutPic::Ready(frame),
                 shape: field.traits.shape(width, height, FrameCropMargins::default()),
-                recovered: field.recovered,
-                id: field.output_id,
+                entry: field.entry,
             },
             pic_order_cnt: field.field_poc,
             frame_num: field.frame_num,
@@ -2825,11 +2648,9 @@ impl H264CodecDecoder {
         }
     }
 
-    /// A picture's turn in output order: FFmpeg outputs it only when it
-    /// is recovered, as decided when FFmpeg took it from `delayed_pic`
-    /// ([`Recovery::shows`]); `receive_frame` returns what passes.
+    /// Apply the random access boundary only after §C.4 bumping.
     fn release(&mut self, picture: OutputPicture) {
-        if self.recovery.shows(picture.id, picture.recovered) {
+        if self.recovery.present(picture.entry) {
             self.ready.push_back(picture);
         }
     }
@@ -2906,12 +2727,7 @@ impl H264CodecDecoder {
     ///   recovered;
     /// * none is made while a first field waits for its pair;
     /// * when the SPS does not allow gaps, the gap frames are
-    ///   `invalid_gap` ([`Self::prune_invalid_gaps`]) and reset the POC
-    ///   history of the output-order estimate.
-    ///
-    /// A stream entered at a non-IDR picture opens with such a gap
-    /// (`ff_prev_frame_num` is −1), and FFmpeg's unmarked random access
-    /// point heuristic counts its frames.
+    ///   `invalid_gap` ([`Self::prune_invalid_gaps`]).
     fn conceal_frame_num_gap(&mut self, sps: &Sps, frame_num: u32) {
         let max = 1i32 << (sps.log2_max_frame_num_minus4 + 4);
         let frame_num = frame_num as i32;
@@ -2937,9 +2753,6 @@ impl H264CodecDecoder {
             self.ft_materialize();
             // FFmpeg's `short_ref[0]` before this gap frame joins.
             let newest = self.newest_short_term_frame(sps);
-            if !gaps_allowed {
-                self.recovery.reset_poc_history();
-            }
             prev = (prev + 1) % max;
             let gap_frame_num = prev as u32;
             ref_list::sliding_window_marking(
@@ -2960,7 +2773,7 @@ impl H264CodecDecoder {
                         sps.bit_depth_luma_minus8 + 8,
                         sps.bit_depth_chroma_minus8 + 8,
                     );
-                    pic.gray = !self.recovery.any_recovered();
+                    pic.gray = !self.recovery.presenting();
                     (pic, GRAY_GAP_POC)
                 }
             };
@@ -3474,7 +3287,6 @@ impl Decoder for H264CodecDecoder {
                     .push_back(Queued::Packet(packet.pts, packet.time_base));
             }
         } else {
-            self.packet_start();
             self.pending_pts = packet.pts;
             self.pending_time_base = packet.time_base;
         }
@@ -3611,16 +3423,6 @@ impl H264CodecDecoder {
 }
 
 impl H264CodecDecoder {
-    fn packet_start(&mut self) {
-        let awaiting = self.awaiting_second_field();
-        self.recovery.packet_start(awaiting);
-        if let Some(scp) = self.scp.as_mut() {
-            for sub in &mut scp.subs {
-                let awaiting = sub.awaiting_second_field();
-                sub.recovery.packet_start(awaiting);
-            }
-        }
-    }
     /// Handle one parsed NAL event — directly, or (frame threading)
     /// queued behind the slice-data parses running ahead on the pool.
     fn dispatch_event(&mut self, ev: Event) {
@@ -3696,7 +3498,6 @@ impl H264CodecDecoder {
                 Queued::Packet(pts, tb) => {
                     self.pending_pts = pts;
                     self.pending_time_base = tb;
-                    self.packet_start();
                 }
                 Queued::Event(ev, task) => {
                     if task.is_some() {
@@ -3953,10 +3754,7 @@ impl H264CodecDecoder {
         self.last_slice = None;
         self.decode_errors = 0;
         self.eof = false;
-        // A seek forgets what had recovered (h264_decode_flush), and the
-        // frame last returned no longer describes the output.
-        self.recovery.seek();
-        self.last_geometry = None;
+        self.recovery = Recovery::default();
         // §C.4 — wipe the output queue and any picture that was
         // already bumped but not yet consumed.
         self.output_dpb.reset();
@@ -4201,30 +3999,6 @@ fn picture_to_video_frame(
 }
 
 
-/// What FFmpeg's decoder reinitialises on when a new SPS changes it
-/// (h264_slice.c:1097-1108): the coded size in macroblocks, the chroma
-/// format, the luma bit depth and the sample aspect ratio.
-#[derive(Clone, PartialEq, Eq)]
-struct SpsGeometry {
-    width_in_mbs: u32,
-    height_in_mbs: u32,
-    chroma_format_idc: u32,
-    bit_depth_luma: u32,
-    aspect_ratio: Option<crate::vui::AspectRatioInfo>,
-}
-
-impl SpsGeometry {
-    fn of(sps: &Sps) -> Self {
-        Self {
-            width_in_mbs: sps.pic_width_in_mbs(),
-            height_in_mbs: sps.frame_height_in_mbs(),
-            chroma_format_idc: sps.chroma_format_idc,
-            bit_depth_luma: sps.bit_depth_luma_minus8 + 8,
-            aspect_ratio: sps.vui.as_ref().and_then(|v| v.aspect_ratio.clone()),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     //! Unit tests for the §C.2.2 / §C.4 wiring through
@@ -4258,8 +4032,7 @@ mod tests {
             }),
             shape: ShapeTraits { pixel_format: Some(PixelFormat::Gray8), ..Default::default() }
                 .shape(1, 1, FrameCropMargins::default()),
-            recovered: crate::recovery::RECOVERED_IDR,
-            id: None,
+            entry: true,
         }
     }
 
@@ -4914,70 +4687,32 @@ mod tests {
             pps: test_pps(),
             any_slice_succeeded: true,
             ft: None,
-            recovered: 0,
-            frame_intra: false,
-            frame_b: false,
+            entry: nut == 5,
             gray: false,
-            output_id: None,
         });
     }
 
-    fn assert_abandoned_recovery_records_retired(any_slice_succeeded: bool) {
-        // One 16x16 picture at a time, four IDs per state. Exercise
-        // decisions already taken, delayed pictures and out-of-order
-        // fallback flags without growing picture buffers or exhausting memory.
-        for (depth, out_of_order, live) in [
-            (0, false, (0, 0, 1)),
-            (2, false, (1, 1, 0)),
-            (0, true, (0, 1, 0)),
-        ] {
+    #[test]
+    fn failed_or_incomplete_entry_cannot_start_presentation() {
+        for succeeded in [false, true] {
             let mut dec = H264CodecDecoder::new(CodecId::new("h264"));
-            dec.recovery.set_container_reorder_depth(depth);
-            if out_of_order {
-                dec.recovery.select_output(100, 16, false, false, 0);
-                assert!(!dec.recovery.shows(Some(100), 0));
-            }
-            for id in 0..4 {
-                seed_in_progress(&mut dec, 1, 0, hdr_base());
-                let picture = dec.in_progress.as_mut().unwrap();
-                picture.any_slice_succeeded = any_slice_succeeded;
-                // The grid has an unavailable MB: a successful slice
-                // still leaves an incomplete picture in the second case.
-                picture.output_id = Some(id);
-                dec.recovery.select_output(id, id as i32 * 2, false, false, 0);
-                assert_eq!(dec.recovery.record_counts(), live);
-                dec.finalize_in_progress_picture().unwrap();
-                assert!(dec.in_progress.is_none());
-                assert!(matches!(dec.receive_frame(), Err(Error::NeedMore)));
-                assert_eq!(
-                    dec.recovery.record_counts(),
-                    (0, 0, 0),
-                    "abandoned ID {id}, succeeded={any_slice_succeeded}, depth={depth}, out_of_order={out_of_order}"
-                );
-            }
+            seed_in_progress(&mut dec, 5, 3, hdr_base());
+            // Even a successful slice leaves this picture incomplete.
+            dec.in_progress.as_mut().unwrap().any_slice_succeeded = succeeded;
+            dec.finalize_in_progress_picture().unwrap();
+            let mut dependent = vf(1);
+            dependent.entry = false;
+            dec.release(dependent);
+            assert!(matches!(dec.receive_frame(), Err(Error::NeedMore)));
+            dec.release(vf(2));
+            assert_eq!(vf_tag(&dec.receive_frame().unwrap()), 2);
         }
     }
 
     #[test]
-    fn recovery_records_retired_for_all_failed_picture() {
-        assert_abandoned_recovery_records_retired(false);
-    }
-
-    #[test]
-    fn recovery_records_retired_for_incomplete_picture() {
-        assert_abandoned_recovery_records_retired(true);
-    }
-
-    #[test]
-    fn recovery_records_retired_for_superseded_field_id() {
+    fn a_complementary_pair_can_start_presentation_on_its_second_field() {
         let mut dec = H264CodecDecoder::new(CodecId::new("h264"));
-        // A boundary can leave a field with its own output ID; pairing
-        // it transfers ownership to the new pair ID, not both IDs.
-        for (id, bottom, fill, recovered) in [
-            (10, false, 30, 0),
-            (11, true, 40, crate::recovery::RECOVERED_IDR),
-        ] {
-            dec.recovery.select_output(id, 8, false, false, recovered);
+        for (bottom, fill) in [(false, 30), (true, 40)] {
             let mut f = field(
                 field_pic(16, 4, fill, 128, 8, 3),
                 bottom,
@@ -4986,11 +4721,9 @@ mod tests {
                 Some(99),
                 FrameCropMargins::default(),
             );
-            f.output_id = Some(id);
-            f.recovered = 0; // Only the pair ID's recorded verdict shows it.
+            f.entry = bottom;
             dec.handle_field_output(f);
         }
-        assert_eq!(dec.recovery.record_counts(), (0, 0, 1));
         dec.flush().unwrap();
         let Frame::Video(frame) = dec.receive_frame().unwrap() else {
             panic!("expected paired video frame");
@@ -5003,17 +4736,12 @@ mod tests {
         assert_eq!(frame.planes[1].data, vec![128; 8 * 4]);
         assert_eq!(frame.planes[2].data, vec![128; 8 * 4]);
         assert!(matches!(dec.receive_frame(), Err(Error::Eof)));
-        assert_eq!(dec.recovery.record_counts(), (0, 0, 0));
     }
 
     #[test]
-    fn recovery_records_are_not_inherited_by_separate_planes() {
+    fn separate_planes_inherit_the_announced_refresh() {
         let mut dec = H264CodecDecoder::new(CodecId::new("h264"));
-        dec.recovery.set_container_reorder_depth(2);
-        for id in 90..93 {
-            dec.recovery.select_output(id, (id - 90) as i32 * 2, false, false, 0);
-        }
-        dec.recovery.recovery_point_sei(1);
+        dec.recovery.announce(1);
         let mut sps = test_sps();
         sps.profile_idc = 244;
         sps.chroma_format_idc = 3;
@@ -5021,62 +4749,40 @@ mod tests {
         let mut header = hdr_base();
         header.slice_type = ST::I;
         header.slice_type_raw = 2;
-        // The empty slice cannot complete even this 16x16 picture.
-        // Whether parsing refuses it or leaves it incomplete, its ID
-        // and the parent's unrelated IDs must not survive in the planes.
+        header.frame_num = 0;
         let _ = dec.route_scp_slice(1, 0, header, Vec::new(), (0, 0), sps, test_pps());
         let scp = dec.scp.as_mut().expect("separate-plane decoders opened");
-        assert!(scp.subs[0].in_progress.is_some());
-        for sub in scp.subs.iter_mut() {
-            sub.finalize_in_progress_picture().unwrap();
-            assert_eq!(sub.recovery.record_counts(), (0, 0, 0));
-            assert_eq!(
-                sub.recovery.picture_start(1, 4, true, false, true),
-                crate::recovery::RECOVERED_SEI,
-                "the pending recovery-point state must still be inherited"
-            );
+        assert!(!scp.subs[0].in_progress.as_ref().unwrap().entry);
+        for (i, sub) in scp.subs.iter_mut().enumerate() {
+            if i != 0 {
+                assert!(!sub.recovery.entry(0, 4, false, true, true));
+            }
+            assert!(sub.recovery.entry(1, 4, false, false, true));
         }
-        assert_eq!(
-            dec.recovery.record_counts(),
-            (2, 2, 1),
-            "the original decoder still owns its picture records"
-        );
     }
 
     #[test]
-    fn recovery_records_are_consumed_on_drain_and_reset() {
-        for reset in [false, true] {
-            let mut dec = H264CodecDecoder::new(CodecId::new("h264"));
-            dec.recovery.set_container_reorder_depth(2);
-            for (id, poc) in [(0, 0), (1, 4), (2, 2)] {
-                dec.recovery.select_output(id, poc, false, false, 0);
-                let mut picture = vf(id as u8);
-                // A false verdict for ID 0 must override these recovered
-                // flags; the two delayed pictures use the EOF fallback.
-                picture.id = Some(id);
-                assert!(dec.output_dpb.push(OutputEntry {
-                    picture,
-                    pic_order_cnt: poc,
-                    frame_num: id,
-                    needed_for_output: true,
-                }).is_none());
-            }
-            assert_eq!(dec.recovery.record_counts(), (2, 2, 1));
-            if reset {
-                seed_in_progress(&mut dec, 1, 0, hdr_base());
-                dec.in_progress.as_mut().unwrap().output_id = Some(3);
-                dec.recovery.select_output(3, 6, false, false, 0);
-                dec.reset().unwrap();
-                assert!(dec.in_progress.is_none());
-                assert!(matches!(dec.receive_frame(), Err(Error::NeedMore)));
-            } else {
-                dec.flush().unwrap();
-                assert_eq!(vf_tag(&dec.receive_frame().unwrap()), 2);
-                assert_eq!(vf_tag(&dec.receive_frame().unwrap()), 1);
-                assert!(matches!(dec.receive_frame(), Err(Error::Eof)));
-            }
-            assert_eq!(dec.recovery.record_counts(), (0, 0, 0));
+    fn random_access_uses_output_order_and_reset_closes_the_gate() {
+        let mut dec = H264CodecDecoder::new(CodecId::new("h264"));
+        for (tag, poc) in [(0, 0), (1, 4), (2, 2)] {
+            let mut picture = vf(tag);
+            picture.entry = tag == 2;
+            assert!(dec.output_dpb.push(OutputEntry {
+                picture,
+                pic_order_cnt: poc,
+                frame_num: u32::from(tag),
+                needed_for_output: true,
+            }).is_none());
         }
+        dec.flush().unwrap();
+        assert_eq!(vf_tag(&dec.receive_frame().unwrap()), 2);
+        assert_eq!(vf_tag(&dec.receive_frame().unwrap()), 1);
+        assert!(matches!(dec.receive_frame(), Err(Error::Eof)));
+        dec.reset().unwrap();
+        let mut dependent = vf(3);
+        dependent.entry = false;
+        dec.release(dependent);
+        assert!(matches!(dec.receive_frame(), Err(Error::NeedMore)));
     }
 
     /// §7.4.1.2.4 — no picture in progress ⇒ any slice starts a new
@@ -5520,11 +5226,7 @@ mod tests {
             pts,
             crop,
             traits: ShapeTraits { pixel_format: Some(PixelFormat::Yuv420P), ..Default::default() },
-            recovered: crate::recovery::RECOVERED_IDR,
-            frame_intra: true,
-            frame_b: false,
-            idr: false,
-            output_id: None,
+            entry: true,
         }
     }
 

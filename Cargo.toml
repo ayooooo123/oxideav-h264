@@ -3,7 +3,7 @@ name = "oxideav-h264"
 version = "0.1.12"
 edition = "2024"
 rust-version = "1.95"
-# src/recovery.rs ports FFmpeg (see LICENSE-LGPL); the rest is MIT.
+# src/recovery.rs remains under LGPL-2.1-or-later; the rest is MIT.
 license = "MIT AND LGPL-2.1-or-later"
 repository = "https://github.com/OxideAV/oxideav-h264"
 homepage = "https://github.com/OxideAV/oxideav-h264"
