@@ -13542,7 +13542,7 @@ impl InterMbJob {
     /// the reference picture it reaches)` — luma rows up to
     /// `yIntL + partHeight + 2` (Table 8-11), chroma rows up to
     /// `yIntC + partHeightC` (eqs. 8-268 / 8-269), clipped into the
-    /// picture.
+    /// picture. Integer motion reads no interpolation margin.
     pub(crate) fn ref_bands(
         &self,
         plan: &FtSlicePlan,
@@ -13579,14 +13579,17 @@ impl InterMbJob {
                 if !used || ref_idx < 0 {
                     continue;
                 }
-                let ly = mb_py + part.y as i32 + (mv.y >> 2) + part.h as i32 + 2;
+                let end = mb_py + part.y as i32 + part.h as i32;
+                let margin = if (mv.x | mv.y) & 3 == 0 { -1 } else { 2 };
+                let ly = end + (mv.y >> 2) + margin;
                 let mut band = (ly.clamp(0, h - 1) / 16) as usize;
                 if chroma_array_type == 1 || chroma_array_type == 2 {
-                    let cy = if chroma_array_type == 1 {
-                        mb_py / 2 + part.y as i32 / 2 + (mv.y >> 3) + part.h as i32 / 2
+                    let (end_c, dy) = if chroma_array_type == 1 {
+                        (end / 2, mv.y)
                     } else {
-                        mb_py + part.y as i32 + ((mv.y * 2) >> 3) + part.h as i32
+                        (end, mv.y * 2)
                     };
+                    let cy = end_c + (dy >> 3) - i32::from((mv.x | dy) & 7 == 0);
                     let cb = (cy.clamp(0, ch - 1) / chroma_band_rows.max(1) as i32) as usize;
                     band = band.max(cb);
                 }
@@ -13907,7 +13910,7 @@ impl FtPrecheck {
         slice_header: &SliceHeader,
         sps: &Sps,
         ref_pics: &R,
-        grid: &mut MbGrid,
+        assembled: &mut Option<MbGrid>,
     ) -> (FtSlicePlan, Result<(), ReconstructError>) {
         let FtPrecheck {
             mut plan,
@@ -13933,22 +13936,12 @@ impl FtPrecheck {
             }
         }
         let first = slice_header.first_mb_in_slice as usize;
-        let n = grid.info.len().min(src.info.len());
-        let end = (first + plan.accepted).min(n);
-        if first == 0
-            && end == n
-            && error.is_none()
-            && grid.width_in_mbs == src.width_in_mbs
-            && grid.info.iter().all(|i| !i.available && i.slice_id < 0)
-        {
-            *grid = src;
-        } else {
+        if let Some(grid) = assembled {
+            let n = grid.info.len().min(src.info.len());
+            let end = (first + plan.accepted).min(n);
             if first < end {
-                grid.info[first..end].clone_from_slice(&src.info[first..end]);
+                grid.info[first..end].copy_from_slice(&src.info[first..end]);
             }
-            // The failing macroblock keeps what was stamped on it before
-            // the failure: by the checks for a rejected reference (an
-            // inter macroblock), all of it for any other failure.
             if error.is_some() && end < n {
                 if ref_failure {
                     let info = &mut grid.info[end];
@@ -13958,8 +13951,21 @@ impl FtPrecheck {
                     grid.info[end] = src.info[end];
                 }
             }
+        } else {
+            // No earlier slice: this grid already includes our successful
+            // macroblocks, even when the slice covers only part of a frame.
+            let mut grid = src;
+            if ref_failure {
+                let end = first + plan.accepted;
+                if let Some(rest) = grid.info.get_mut(end..) {
+                    rest.fill(crate::mb_grid::MbInfo::default());
+                    if let Some(failed) = rest.first_mut() {
+                        failed.slice_id = first as i32;
+                    }
+                }
+            }
+            *assembled = Some(grid);
         }
-        grid.mbaff_frame_flag = false;
         (plan, error.map_or(Ok(()), Err))
     }
 }

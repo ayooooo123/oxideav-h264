@@ -64,31 +64,6 @@ impl<'a> PlaneSrc<'a> {
             PlaneSrc::Flat { height, .. } | PlaneSrc::Banded { height, .. } => height,
         }
     }
-
-    /// Row `y` (`y < height`), `width` samples long.
-    #[inline]
-    fn row(&self, y: usize) -> SamplesRef<'a> {
-        match *self {
-            PlaneSrc::Flat {
-                data,
-                stride,
-                width,
-                ..
-            } => data.slice(y * stride..y * stride + width),
-            PlaneSrc::Banded {
-                bands,
-                band_rows,
-                width,
-                ..
-            } => {
-                let band = bands[y / band_rows]
-                    .get()
-                    .expect("reference band read before it was published");
-                let o = (y % band_rows) * width;
-                band.slice(o..o + width)
-            }
-        }
-    }
 }
 
 /// Gather the `ww`x`wh` window whose top-left integer sample is
@@ -123,14 +98,32 @@ fn gather(
         } => gather_flat(
             d, stride, x0, y0, ww, wh, width, ymax, inside_x, out, ostride,
         ),
-        PlaneSrc::Banded { .. } => {
-            for r in 0..wh {
-                let y = (y0 + r as i32).clamp(0, ymax) as usize;
-                let o = &mut out[r * ostride..r * ostride + ww];
-                match src.row(y) {
-                    SamplesRef::U8(row) => gather_row(row, x0, width, inside_x, o),
-                    SamplesRef::U16(row) => gather_row(row, x0, width, inside_x, o),
+        PlaneSrc::Banded { bands, band_rows, .. } => {
+            // Acquire once per contiguous band. The first and last bands
+            // also supply the clamped rows outside the picture.
+            let mut r = 0;
+            while r < wh {
+                let y = y0 + r as i32;
+                let b = y.clamp(0, ymax) as usize / band_rows;
+                let top = (b * band_rows) as i32;
+                let last = (ymax - top).min(band_rows as i32 - 1);
+                let local_y = y - top;
+                let rows = if top + last == ymax {
+                    wh - r
+                } else {
+                    (wh - r).min((last + 1 - local_y) as usize)
+                };
+                let data = bands[b].get().expect("reference band read before it was published");
+                let dst = &mut out[r * ostride..];
+                match data.as_ref() {
+                    SamplesRef::U8(d) => gather_flat(
+                        d, width as usize, x0, local_y, ww, rows, width, last, inside_x, dst, ostride,
+                    ),
+                    SamplesRef::U16(d) => gather_flat(
+                        d, width as usize, x0, local_y, ww, rows, width, last, inside_x, dst, ostride,
+                    ),
                 }
+                r += rows;
             }
         }
     }

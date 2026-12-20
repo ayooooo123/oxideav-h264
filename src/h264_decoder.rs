@@ -159,8 +159,8 @@ struct PictureInProgress {
     /// MB metadata for the assembled picture. Carries §6.4.11 availability
     /// plus per-MB QP/CBP/etc. across slice boundaries so continuation
     /// slices see prior slices' MBs as neighbours during intra prediction
-    /// and deblocking.
-    grid: MbGrid,
+    /// and deblocking. Adopt the first parser worker's grid when present.
+    grid: Option<MbGrid>,
     /// The `(nal_unit_type, nal_ref_idc, header)` of the *first* slice of
     /// this picture — the identity used for §7.4.1.2.4 comparisons against
     /// subsequent slices.
@@ -1400,7 +1400,6 @@ impl H264CodecDecoder {
                 sps.bit_depth_luma_minus8 + 8,
                 sps.bit_depth_chroma_minus8 + 8,
             );
-            let grid = MbGrid::new(sps.pic_width_in_mbs(), pic_height_in_mbs);
             let structure =
                 pic_structure_from_flags(header.field_pic_flag, header.bottom_field_flag);
 
@@ -1417,7 +1416,7 @@ impl H264CodecDecoder {
 
             self.in_progress = Some(PictureInProgress {
                 pic,
-                grid,
+                grid: None,
                 first_nal_unit_type: nal_unit_type,
                 first_nal_ref_idc: nal_ref_idc,
                 first_header: header.clone(),
@@ -1933,6 +1932,10 @@ impl H264CodecDecoder {
             list_0_pair_keys: l0_pair_keys,
             list_1_pair_keys: l1_pair_keys,
         };
+        let new_grid = || MbGrid::new(
+            in_progress.sps.pic_width_in_mbs(),
+            in_progress.sps.pic_height_in_mbs(in_progress.first_header.field_pic_flag),
+        );
         let recon = if ft_slice {
             // Frame threading — the decoding-order part now; the sample
             // stage later, on the pool, with owned reference handles.
@@ -1943,8 +1946,9 @@ impl H264CodecDecoder {
                 }
                 _ => {
                     let ftp = in_progress.ft.as_mut().expect("frame-threaded picture");
-                    if ftp.refs.len() != in_progress.grid.info.len() {
-                        ftp.refs = vec![[[-1; 4]; 2]; in_progress.grid.info.len()];
+                    let grid = in_progress.grid.get_or_insert_with(new_grid);
+                    if defer_motion && ftp.refs.len() != grid.info.len() {
+                        ftp.refs = vec![[[-1; 4]; 2]; grid.info.len()];
                     }
                     let cat = sps.chroma_array_type();
                     let mut check = |list: u8, idx: u32, _mb: usize| {
@@ -1957,7 +1961,7 @@ impl H264CodecDecoder {
                         pps,
                         &provider,
                         &mut in_progress.pic,
-                        &mut in_progress.grid,
+                        grid,
                         defer_motion.then_some(reconstruct::FtDefer {
                             refs: &mut ftp.refs[..],
                             check_ref: &mut check,
@@ -1990,7 +1994,7 @@ impl H264CodecDecoder {
                 pps,
                 &provider,
                 &mut in_progress.pic,
-                &mut in_progress.grid,
+                in_progress.grid.get_or_insert_with(new_grid),
                 if cfg!(target_arch = "wasm32") { 1 } else { self.threads },
             )
             .map(|()| sd.mb_field_decoding_flags)
@@ -2158,12 +2162,13 @@ impl H264CodecDecoder {
         // walked ~4 MBs before CABAC-end then handed off to the next
         // slice — total coverage ≪ PicSizeInMbs, leaving most of the
         // luma + chroma planes zero on output.
-        if in_progress.grid.info.iter().any(|m| !m.available) {
+        let grid = in_progress.grid.expect("a reconstructed slice has a grid");
+        if grid.info.iter().any(|m| !m.available) {
             return Ok(());
         }
         let PictureInProgress {
             mut pic,
-            grid,
+            grid: _,
             first_nal_unit_type: _,
             first_nal_ref_idc: _,
             first_header,
@@ -2191,7 +2196,7 @@ impl H264CodecDecoder {
         // before.
         // (A frame-threaded picture's motion is derived and published
         // by its pool job.)
-        if ft.is_none() {
+        if ft.is_none() && is_reference {
             snapshot_grid_into_picture(&mut pic, &grid);
         }
 
@@ -3424,8 +3429,10 @@ impl H264CodecDecoder {
         for w in ftp.works.iter_mut() {
             w.refs.resolve_colocated_motion();
         }
-        reconstruct::ft_motion_stage(&mut ftp.works, &ip.pic, &mut ip.grid);
-        crate::frame_thread::run_pixels(&mut ip.pic, &mut ip.grid, &ftp.works, None, None);
+        if let Some(grid) = &mut ip.grid {
+            reconstruct::ft_motion_stage(&mut ftp.works, &ip.pic, grid);
+            crate::frame_thread::run_pixels(&mut ip.pic, grid, &ftp.works, None, None);
+        }
         self.ft_materialize();
     }
 
@@ -4512,7 +4519,7 @@ mod tests {
         let grid = MbGrid::new(1, 1);
         dec.in_progress = Some(PictureInProgress {
             pic,
-            grid,
+            grid: Some(grid),
             first_nal_unit_type: nut,
             first_nal_ref_idc: nri,
             first_header: header,
