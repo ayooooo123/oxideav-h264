@@ -165,6 +165,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn diagonal_rounding_clips_to_the_declared_sample_depth() {
+        for depth in [8, 10, 12, 14, 15, 16] {
+            let max = (1 << depth) - 1;
+            let src = make_plane(32, 27, |x, y| {
+                if ((x * 7) ^ (y + x / 2)) % 11 < 5 { max } else { 0 }
+            });
+            for (x, y) in [(4, 5), (-1, 15)] {
+                for (xf, yf) in [(2, 2), (2, 3), (1, 2), (0, 1), (3, 0)] {
+                    let mut expected = [0; 16 * 16];
+                    let mut actual = expected;
+                    scalar::interpolate_luma(
+                        &src, 32, 32, 27, x, y, xf, yf, 16, 16, depth, &mut expected, 16,
+                    ).unwrap();
+                    chunked::interpolate_luma(
+                        &src, 32, 32, 27, x, y, xf, yf, 16, 16, depth, &mut actual, 16,
+                    ).unwrap();
+                    assert_eq!(actual, expected, "{depth} bits, ({x}, {y}), phase {xf},{yf}");
+                }
+            }
+        }
+    }
+
     /// Edge replication path — request samples past the right/bottom edge.
     #[test]
     fn luma_chunked_matches_scalar_edges() {
