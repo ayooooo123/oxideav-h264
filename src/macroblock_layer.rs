@@ -3891,26 +3891,6 @@ fn pad_to_16(v: impl AsRef<[i32]>) -> [i32; 16] {
     out
 }
 
-/// The coefficient levels of one residual block (at most 64), held
-/// inline instead of in a per-block heap allocation.
-struct CoeffBlock {
-    buf: [i32; 64],
-    len: usize,
-}
-
-impl std::ops::Deref for CoeffBlock {
-    type Target = [i32];
-    fn deref(&self) -> &[i32] {
-        &self.buf[..self.len]
-    }
-}
-
-impl AsRef<[i32]> for CoeffBlock {
-    fn as_ref(&self) -> &[i32] {
-        self
-    }
-}
-
 /// Count non-zero entries in a decoded residual block — this is the
 /// `TotalCoeff(coeff_token)` value the CAVLC engine decoded. We do
 /// not modify `parse_residual_block_cavlc` to return the token directly
@@ -4460,7 +4440,8 @@ fn parse_residual_cavlc_only(
 
 /// §7.3.5.3.3 — residual_block_cabac(coeffLevel, startIdx, endIdx, maxNumCoeff).
 ///
-/// Drives the four-stage CABAC residual loop:
+/// The caller always scans from zero to `max_num_coeff - 1`. Decode
+/// directly into the destination shape, including any zero AC padding.
 ///   1. coded_block_flag (§9.3.3.1.1.9 / Table 9-42)
 ///      — skipped when `maxNumCoeff == 64` and ChromaArrayType != 3
 ///      (8x8 blocks have coded_block_flag inferred from CBP).
@@ -4478,24 +4459,19 @@ fn parse_residual_cavlc_only(
 /// using the `CabacNeighbourGrid` (when available) or defaulting to
 /// the spec's "not available" fallback per §9.3.3.1.1.9 Table 9-42.
 #[allow(clippy::too_many_arguments)]
-fn parse_residual_block_cabac(
+fn parse_residual_block_cabac<const N: usize>(
     cabac: &mut CabacDecoder<'_>,
     ctxs: &mut CabacContexts,
     block_type: BlockType,
-    start_idx: u32,
-    end_idx: u32,
     max_num_coeff: u32,
     chroma_array_type: u32,
     neighbour_cbf_left: Option<bool>,
     neighbour_cbf_above: Option<bool>,
     field: bool,
-) -> McblResult<(CoeffBlock, bool)> {
-    // Residual blocks hold at most 64 coefficients (§7.3.5.3.3).
-    let len = ((end_idx - start_idx + 1) as usize).min(64);
-    let mut out = CoeffBlock {
-        buf: [0i32; 64],
-        len,
-    };
+) -> McblResult<([i32; N], bool)> {
+    const { assert!(N <= 64) };
+    debug_assert!((1..=N as u32).contains(&max_num_coeff));
+    let mut out = [0i32; N];
 
     // §7.3.5.3.3 — coded_block_flag is suppressed for 8x8 blocks unless
     // we're in 4:4:4 (where 8x8 CBP semantics differ).
@@ -4515,13 +4491,9 @@ fn parse_residual_block_cabac(
         return Ok((out, false));
     }
 
-    // §7.3.5.3.3 — significance map, in forward scan order.
-    // `num_coeff` is the count of coefficients still to decode including
-    // the "last" one; it starts at `end_idx - start_idx + 1` and shrinks
-    // when `last_significant_coeff_flag[i]` fires.
-    let mut significant = [false; 64];
-    let span = end_idx - start_idx + 1;
-    let mut num_coeff_in_scan = span; // positions 0..num_coeff_in_scan-1 remain
+    // One bit per position. Removing the highest set bit walks only
+    // nonzero levels, in the reverse order required by §7.3.5.3.3.
+    let mut significant = 0u64;
     // `field` (parameter) — §9.3.3.1.3 / Table 9-34: FIELD-coded
     // macroblocks (MBAFF field MBs / field pictures) select the field
     // ctxIdxOffset column for significant_coeff_flag /
@@ -4531,43 +4503,32 @@ fn parse_residual_block_cabac(
     // (Min(levelListIdx / NumC8x8, 2)); 2 at 4:2:2, 1 otherwise.
     let num_c8x8 = if chroma_array_type == 2 { 2 } else { 1 };
     let mut i: u32 = 0;
-    while i + 1 < num_coeff_in_scan {
-        let sig = decode_significant_coeff_flag(cabac, ctxs, block_type, i, field, num_c8x8)?;
-        significant[i as usize] = sig;
-        if sig {
-            let last =
-                decode_last_significant_coeff_flag(cabac, ctxs, block_type, i, field, num_c8x8)?;
-            if last {
-                num_coeff_in_scan = i + 1;
+    while i + 1 < max_num_coeff {
+        if decode_significant_coeff_flag(cabac, ctxs, block_type, i, field, num_c8x8)? {
+            if decode_last_significant_coeff_flag(cabac, ctxs, block_type, i, field, num_c8x8)? {
                 break;
             }
+            significant |= 1u64 << i;
         }
         i += 1;
     }
-    // The final scan position in `num_coeff_in_scan` is implicitly
-    // significant (that's what made the while loop terminate, either via
-    // `last_significant_coeff_flag == 1` or by hitting the trailing
-    // position that's always the block's last non-zero by construction).
-    significant[(num_coeff_in_scan - 1) as usize] = true;
+    // Explicit last flag or implicit final coefficient (including bit 63).
+    significant |= 1u64 << i;
 
     // §7.3.5.3.3 — reverse-scan abs level + sign decode. The ctxIdx for
     // coeff_abs_level_minus1 bins 0 and 1+ depend on the running counts
     // of previously-decoded |level|=1 and |level|>1 values per §9.3.3.1.3.
     let mut num_eq1: u32 = 0;
     let mut num_gt1: u32 = 0;
-    for pos in (0..num_coeff_in_scan).rev() {
-        if !significant[pos as usize] {
-            continue;
-        }
+    while significant != 0 {
+        let pos = 63 - significant.leading_zeros();
+        significant ^= 1u64 << pos;
         let abs_m1 = decode_coeff_abs_level_minus1(cabac, ctxs, block_type, num_eq1, num_gt1)?;
         let sign = decode_coeff_sign_flag(cabac)?;
-        let val = ((abs_m1 + 1) as i32) * if sign { -1 } else { 1 };
-        out.buf[pos as usize] = val;
-        if abs_m1 == 0 {
-            num_eq1 += 1;
-        } else {
-            num_gt1 += 1;
-        }
+        let level = (abs_m1 + 1) as i32;
+        out[pos as usize] = if sign { -level } else { level };
+        num_eq1 += u32::from(abs_m1 == 0);
+        num_gt1 += u32::from(abs_m1 != 0);
     }
     Ok((out, true))
 }
@@ -4633,8 +4594,6 @@ fn parse_residual_cabac_only(
             cabac,
             ctxs,
             BlockType::Luma16x16Dc,
-            0,
-            15,
             16,
             chroma_array_type,
             ca,
@@ -4642,7 +4601,7 @@ fn parse_residual_cabac_only(
             field,
         )?;
         curr_cbf.cbf_luma_16x16_dc = coded;
-        out.residual_luma_dc = Some(pad_to_16(blk));
+        out.residual_luma_dc = Some(blk);
     }
 
     // --- Luma AC / 4x4 blocks / 8x8 blocks ---
@@ -4668,8 +4627,6 @@ fn parse_residual_cabac_only(
                     cabac,
                     ctxs,
                     BlockType::Luma16x16Ac,
-                    0,
-                    14,
                     15,
                     chroma_array_type,
                     ca,
@@ -4677,7 +4634,7 @@ fn parse_residual_cabac_only(
                     field,
                 )?;
                 curr_cbf.cbf_luma_16x16_ac[blk_idx as usize] = coded;
-                out.residual_luma.push(pad_to_16(blk));
+                out.residual_luma.push(blk);
             }
         }
     } else if transform_size_8x8_flag {
@@ -4702,12 +4659,10 @@ fn parse_residual_cabac_only(
                 } else {
                     (None, None)
                 };
-                let (blk, coded) = parse_residual_block_cabac(
+                let (blk, coded) = parse_residual_block_cabac::<64>(
                     cabac,
                     ctxs,
                     BlockType::Luma8x8,
-                    0,
-                    63,
                     64,
                     chroma_array_type,
                     ca,
@@ -4720,14 +4675,7 @@ fn parse_residual_cabac_only(
                     let idx = (blk8 * 4 + sub) as usize;
                     curr_cbf.cbf_luma_4x4[idx] = coded;
                 }
-                // Pad the 64 coefficients into four 16-slot arrays.
-                for sub in 0..4 {
-                    let mut chunk = [0i32; 16];
-                    for k in 0..16 {
-                        chunk[k] = blk[sub * 16 + k];
-                    }
-                    out.residual_luma.push(chunk);
-                }
+                out.residual_luma.extend_from_slice(blk.as_chunks::<16>().0);
             }
         }
     } else {
@@ -4754,8 +4702,6 @@ fn parse_residual_cabac_only(
                         cabac,
                         ctxs,
                         BlockType::Luma4x4,
-                        0,
-                        15,
                         16,
                         chroma_array_type,
                         ca,
@@ -4763,7 +4709,7 @@ fn parse_residual_cabac_only(
                         field,
                     )?;
                     curr_cbf.cbf_luma_4x4[blk_idx as usize] = coded;
-                    out.residual_luma.push(pad_to_16(blk));
+                    out.residual_luma.push(blk);
                 }
             }
         }
@@ -4793,12 +4739,10 @@ fn parse_residual_cabac_only(
             } else {
                 (None, None)
             };
-            let (cb_dc, cb_coded) = parse_residual_block_cabac(
+            let (cb_dc, cb_coded) = parse_residual_block_cabac::<16>(
                 cabac,
                 ctxs,
                 BlockType::ChromaDc,
-                0,
-                max_dc - 1,
                 max_dc,
                 chroma_array_type,
                 ca_cb,
@@ -4806,7 +4750,7 @@ fn parse_residual_cabac_only(
                 field,
             )?;
             curr_cbf.cbf_cb_dc = cb_coded;
-            out.residual_chroma_dc_cb = cb_dc.to_vec();
+            out.residual_chroma_dc_cb = cb_dc[..max_dc as usize].to_vec();
 
             let (ca_cr, cb_cr) = if let Some(g) = grid_ref {
                 let (a, b) = cabac_cbf_cond_terms(
@@ -4823,12 +4767,10 @@ fn parse_residual_cabac_only(
             } else {
                 (None, None)
             };
-            let (cr_dc, cr_coded) = parse_residual_block_cabac(
+            let (cr_dc, cr_coded) = parse_residual_block_cabac::<16>(
                 cabac,
                 ctxs,
                 BlockType::ChromaDc,
-                0,
-                max_dc - 1,
                 max_dc,
                 chroma_array_type,
                 ca_cr,
@@ -4836,7 +4778,7 @@ fn parse_residual_cabac_only(
                 field,
             )?;
             curr_cbf.cbf_cr_dc = cr_coded;
-            out.residual_chroma_dc_cr = cr_dc.to_vec();
+            out.residual_chroma_dc_cr = cr_dc[..max_dc as usize].to_vec();
         }
 
         if cbp_chroma == 2 {
@@ -4861,8 +4803,6 @@ fn parse_residual_cabac_only(
                     cabac,
                     ctxs,
                     BlockType::ChromaAc,
-                    0,
-                    14,
                     15,
                     chroma_array_type,
                     ca,
@@ -4870,7 +4810,7 @@ fn parse_residual_cabac_only(
                     field,
                 )?;
                 curr_cbf.cbf_cb_ac[blk_idx as usize] = coded;
-                out.residual_chroma_ac_cb.push(pad_to_16(blk));
+                out.residual_chroma_ac_cb.push(blk);
             }
             for blk_idx in 0..num_ac as u8 {
                 let (ca, cb) = if let Some(g) = grid_ref {
@@ -4892,8 +4832,6 @@ fn parse_residual_cabac_only(
                     cabac,
                     ctxs,
                     BlockType::ChromaAc,
-                    0,
-                    14,
                     15,
                     chroma_array_type,
                     ca,
@@ -4901,7 +4839,7 @@ fn parse_residual_cabac_only(
                     field,
                 )?;
                 curr_cbf.cbf_cr_ac[blk_idx as usize] = coded;
-                out.residual_chroma_ac_cr.push(pad_to_16(blk));
+                out.residual_chroma_ac_cr.push(blk);
             }
         }
     } else if chroma_array_type == 0 {
@@ -4950,8 +4888,6 @@ fn parse_residual_cabac_only(
                     cabac,
                     ctxs,
                     bt_dc,
-                    0,
-                    15,
                     16,
                     chroma_array_type,
                     ca,
@@ -4960,10 +4896,10 @@ fn parse_residual_cabac_only(
                 )?;
                 if plane_is_cr {
                     curr_cbf.cbf_cr_16x16_dc = coded;
-                    out.residual_cr_16x16_dc = Some(Box::new(pad_to_16(blk)));
+                    out.residual_cr_16x16_dc = Some(Box::new(blk));
                 } else {
                     curr_cbf.cbf_cb_16x16_dc = coded;
-                    out.residual_cb_16x16_dc = Some(Box::new(pad_to_16(blk)));
+                    out.residual_cb_16x16_dc = Some(Box::new(blk));
                 }
             }
 
@@ -4990,8 +4926,6 @@ fn parse_residual_cabac_only(
                             cabac,
                             ctxs,
                             bt_ac,
-                            0,
-                            14,
                             15,
                             chroma_array_type,
                             ca,
@@ -5000,10 +4934,10 @@ fn parse_residual_cabac_only(
                         )?;
                         if plane_is_cr {
                             curr_cbf.cbf_cr_16x16_ac[blk_idx as usize] = coded;
-                            out.residual_cr_luma_like.push(pad_to_16(blk));
+                            out.residual_cr_luma_like.push(blk);
                         } else {
                             curr_cbf.cbf_cb_16x16_ac[blk_idx as usize] = coded;
-                            out.residual_cb_luma_like.push(pad_to_16(blk));
+                            out.residual_cb_luma_like.push(blk);
                         }
                     }
                 }
@@ -5029,12 +4963,10 @@ fn parse_residual_cabac_only(
                         } else {
                             (None, None)
                         };
-                        let (blk, coded) = parse_residual_block_cabac(
+                        let (blk, coded) = parse_residual_block_cabac::<64>(
                             cabac,
                             ctxs,
                             bt_8x8,
-                            0,
-                            63,
                             64,
                             chroma_array_type,
                             ca,
@@ -5052,17 +4984,12 @@ fn parse_residual_cabac_only(
                                 curr_cbf.cbf_cb_luma_4x4[idx] = coded;
                             }
                         }
-                        for sub in 0..4 {
-                            let mut chunk = [0i32; 16];
-                            for k in 0..16 {
-                                chunk[k] = blk[sub * 16 + k];
-                            }
-                            if plane_is_cr {
-                                out.residual_cr_luma_like.push(chunk);
-                            } else {
-                                out.residual_cb_luma_like.push(chunk);
-                            }
-                        }
+                        let dst = if plane_is_cr {
+                            &mut out.residual_cr_luma_like
+                        } else {
+                            &mut out.residual_cb_luma_like
+                        };
+                        dst.extend_from_slice(blk.as_chunks::<16>().0);
                     }
                 }
             } else {
@@ -5089,8 +5016,6 @@ fn parse_residual_cabac_only(
                                 cabac,
                                 ctxs,
                                 bt_4x4,
-                                0,
-                                15,
                                 16,
                                 chroma_array_type,
                                 ca,
@@ -5099,10 +5024,10 @@ fn parse_residual_cabac_only(
                             )?;
                             if plane_is_cr {
                                 curr_cbf.cbf_cr_luma_4x4[blk_idx as usize] = coded;
-                                out.residual_cr_luma_like.push(pad_to_16(blk));
+                                out.residual_cr_luma_like.push(blk);
                             } else {
                                 curr_cbf.cbf_cb_luma_4x4[blk_idx as usize] = coded;
-                                out.residual_cb_luma_like.push(pad_to_16(blk));
+                                out.residual_cb_luma_like.push(blk);
                             }
                         }
                     }
