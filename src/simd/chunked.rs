@@ -200,13 +200,35 @@ mod v4 {
         }
 
         #[inline(always)]
+        fn round_clip<const SHIFT: u32>(self, max_v: i32) -> Self {
+            let rounded = self.0.map(|v| (v + (1 << (SHIFT - 1))) >> SHIFT);
+            // SSE2 lacks signed 32-bit min/max. Saturating to i16 first
+            // preserves every value in the final range up to 15 bits.
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            if (0..=i16::MAX as i32).contains(&max_v) {
+                use core::arch::x86_64::*;
+                // SAFETY: SSE2 is enabled and both arrays hold 16 bytes.
+                unsafe {
+                    let v = _mm_loadu_si128(rounded.as_ptr().cast());
+                    let zero = _mm_setzero_si128();
+                    let pos = _mm_max_epi16(_mm_packs_epi32(v, v), zero);
+                    let clipped = _mm_min_epi16(pos, _mm_set1_epi16(max_v as i16));
+                    let mut out = [0; 4];
+                    _mm_storeu_si128(out.as_mut_ptr().cast(), _mm_unpacklo_epi16(clipped, zero));
+                    return Self(out);
+                }
+            }
+            Self(rounded.map(|v| super::clip1(v, max_v)))
+        }
+
+        #[inline(always)]
         pub fn shr5_clip(self, max_v: i32) -> Self {
-            Self(self.0.map(|v| super::clip1((v + 16) >> 5, max_v)))
+            self.round_clip::<5>(max_v)
         }
 
         #[inline(always)]
         pub fn shr10_clip(self, max_v: i32) -> Self {
-            Self(self.0.map(|v| super::clip1((v + 512) >> 10, max_v)))
+            self.round_clip::<10>(max_v)
         }
 
         #[inline(always)]
