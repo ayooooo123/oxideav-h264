@@ -142,6 +142,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn crossed_half_samples_round_before_averaging_at_high_depth() {
+        for depth in [10, 12, 14] {
+            let max = (1 << depth) - 1;
+            let src = make_plane(15, 21, |x, y| {
+                if (x + 3 * y) % 5 < 2 { max } else { (x * 151 + y * 991) & max }
+            });
+            for xf in [1, 3] {
+                for yf in [1, 3] {
+                    let mut expected = [-1; 16 * 11];
+                    let mut got = expected;
+                    scalar::interpolate_luma(
+                        &src, 15, 13, 21, 2, 2, xf, yf, 8, 16, depth, &mut expected, 11,
+                    ).unwrap();
+                    chunked::interpolate_luma(
+                        &src, 15, 13, 21, 2, 2, xf, yf, 8, 16, depth, &mut got, 11,
+                    ).unwrap();
+                    assert_eq!(got, expected, "depth={depth} xf={xf} yf={yf}");
+                }
+            }
+        }
+    }
+
     /// Edge replication path — request samples past the right/bottom edge.
     #[test]
     fn luma_chunked_matches_scalar_edges() {
