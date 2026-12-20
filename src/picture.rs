@@ -45,11 +45,7 @@ pub struct Picture {
     pub luma: Samples,
     pub cb: Samples,
     pub cr: Samples,
-    /// FFmpeg's `H264Picture.gray` (2da55bf): the samples are the gray
-    /// fill of a frame_num gap frame made before anything recovered, or
-    /// were predicted from such a frame. A reference list entry that is
-    /// gray is replaced by a non-gray default reference once an I slice
-    /// has been decoded (`noref_gray`, h264_refs.c).
+    /// True for the neutral reference inferred at random access (§D.2.8).
     pub gray: bool,
     /// Set by caller after reconstruction.
     pub pic_order_cnt: i32,

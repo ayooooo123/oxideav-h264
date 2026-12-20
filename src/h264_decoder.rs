@@ -43,7 +43,7 @@
 //! this decoder (via [`crate::register`]) stops the "codec not found"
 //! error on the first h264 packet.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use oxideav_core::Decoder;
@@ -224,10 +224,6 @@ struct PictureInProgress {
     ft: Option<FtPicture>,
     /// First picture eligible for display after random access (§D.2.8).
     entry: bool,
-    /// FFmpeg's `gray` for the picture, as its latest slice decided
-    /// (h264_slice.c `h264_slice_init`): false for an I slice, else
-    /// whether a reference the slice's lists hold is gray.
-    gray: bool,
 }
 
 /// §C.4.4 — a decoded PAFF field awaiting its complementary field so the
@@ -434,19 +430,9 @@ pub struct H264CodecDecoder {
     /// For the §8.2.1.1 MMCO-5 hint — the previous reference
     /// picture's `TopFieldOrderCnt`, used only when `prev_had_mmco5`.
     prev_reference_top_foc: i32,
-    /// FFmpeg's `h->poc.prev_frame_num` (2da55bf): the `frame_num` of the
-    /// previous picture, reference or not; 0 at an IDR picture and after
-    /// MMCO 5; −1 for a new decoder and after a seek, so a stream entered
-    /// at a non-IDR picture opens with a frame_num gap. It decides the gap
-    /// frames [`Self::conceal_frame_num_gap`] makes.
-    ff_prev_frame_num: i32,
-    /// FFmpeg's `h->non_gray`: an I slice was decoded since the decoder
-    /// started or was reset by a seek.
-    non_gray: bool,
-    /// DPB keys of the gap frames FFmpeg marks `invalid_gap` (made while
-    /// the SPS does not allow frame_num gaps); see
-    /// [`Self::prune_invalid_gaps`].
-    invalid_gap_keys: HashSet<u32>,
+    /// §8.2.5.2 — last reference number, including inferred references.
+    /// Non-reference pictures need not advance this number.
+    previous_reference: Option<u32>,
     /// §7.4.1.2.1 — the picture geometry of the SPS active for the current
     /// coded video sequence (width and frame height in macroblocks, chroma
     /// format, luma and chroma bit depth), set by its IDR picture (or by the
@@ -547,9 +533,7 @@ impl H264CodecDecoder {
             next_dpb_key: 0,
             prev_had_mmco5: false,
             prev_reference_top_foc: 0,
-            ff_prev_frame_num: -1,
-            non_gray: false,
-            invalid_gap_keys: HashSet::new(),
+            previous_reference: None,
             sequence_geometry: None,
             in_progress: None,
             pending_field: None,
@@ -1367,18 +1351,11 @@ impl H264CodecDecoder {
                 )));
             }
 
-            // FFmpeg's frame_num gap handling (2da55bf h264_field_start):
-            // before every non-IDR picture, whether or not the SPS allows
-            // gaps, missing frame_nums become gap frames — a stream entered
-            // mid-sequence, lost pictures, or a coded gap. An IDR picture
-            // starts the count from 0 (h264dec.c `idr`). FFmpeg never
-            // refuses a picture for its frame_num.
             if is_idr {
-                self.ff_prev_frame_num = 0;
+                self.previous_reference = None;
             } else {
-                self.conceal_frame_num_gap(&sps, header.frame_num);
+                self.infer_missing_references(&sps, header.frame_num);
             }
-            self.ff_prev_frame_num = header.frame_num as i32;
 
             // §8.2.1 — derive POC for this picture. All slices of the
             // same picture will share this value (§7.4.1.2.4).
@@ -1459,7 +1436,6 @@ impl H264CodecDecoder {
                 any_slice_succeeded: false,
                 ft: use_ft.then(FtPicture::default),
                 entry,
-                gray: false,
             });
         }
 
@@ -1580,20 +1556,8 @@ impl H264CodecDecoder {
         let mut l0_pair_keys: Vec<Option<(u32, u32)>> = Vec::new();
         let mut l1_pair_keys: Vec<Option<(u32, u32)>> = Vec::new();
         let mut field_pocs_lt: Option<FieldListPocsLt> = None;
-        // FFmpeg's `default_ref`, `noref_gray` and gray tracking (2da55bf
-        // h264_refs.c `ff_h264_build_ref_list`, h264_slice.c
-        // `h264_slice_init`): after the modifications, an active entry
-        // the DPB cannot supply takes the list's default reference (its
-        // initial first entry); once an I slice has been decoded, a gray
-        // entry takes the first non-gray default reference of the lists.
-        // A P or B slice is gray when an entry it keeps is gray.
-        let list_count = match header.slice_type {
-            SliceType::B => 2,
-            SliceType::P | SliceType::SP => 1,
-            SliceType::I | SliceType::SI => 0,
-        };
-        let non_gray = self.non_gray;
-        let mut slice_gray = false;
+        // On loss, use the nearest preceding valid slot in the same list.
+        // Before the first valid slot, use the list's initial head.
         let (list0, list1) = if is_idr {
             (Vec::new(), Vec::new())
         } else if current_is_field {
@@ -1658,28 +1622,8 @@ impl H264CodecDecoder {
                     current_bottom,
                 );
             }
-            let is_gray = |e: &ref_list::RefFieldEntry| {
-                self.ref_store.get_by_key(e.dpb_key).is_some_and(|p| p.gray)
-            };
-            for li in 0..list_count {
-                let list = if li == 0 { &mut fl0 } else { &mut fl1 };
-                for entry in list.iter_mut() {
-                    if entry.dpb_key == u32::MAX {
-                        *entry = defaults[li].ok_or_else(|| {
-                            Error::invalid("h264: missing reference picture without a default")
-                        })?;
-                    }
-                    if non_gray && is_gray(entry) {
-                        if let Some(d) = (0..list_count)
-                            .map(|j| (li + j) & 1)
-                            .find_map(|l2| defaults[l2].filter(|d| !is_gray(d)))
-                        {
-                            *entry = d;
-                        }
-                    }
-                }
-            }
-            slice_gray = fl0.iter().chain(&fl1).any(is_gray);
+            repair_list(&mut fl0, defaults[0], |e| e.dpb_key)?;
+            repair_list(&mut fl1, defaults[1], |e| e.dpb_key)?;
             let r0 = Self::resolve_field_list(&self.dpb_entries, &self.ref_store, &fl0);
             let r1 = Self::resolve_field_list(&self.dpb_entries, &self.ref_store, &fl1);
             l0_overrides = r0.overrides;
@@ -1780,31 +1724,8 @@ impl H264CodecDecoder {
                     current_bottom,
                 );
             }
-            let is_gray = |key: u32| match pairings.iter().find(|p| p.unit_key == key) {
-                Some(p) => [p.top_key, p.bottom_key]
-                    .iter()
-                    .any(|&k| self.ref_store.get_by_key(k).is_some_and(|pic| pic.gray)),
-                None => self.ref_store.get_by_key(key).is_some_and(|pic| pic.gray),
-            };
-            for li in 0..list_count {
-                let list = if li == 0 { &mut l0 } else { &mut l1 };
-                for key in list.iter_mut() {
-                    if *key == u32::MAX {
-                        *key = defaults[li].ok_or_else(|| {
-                            Error::invalid("h264: missing reference picture without a default")
-                        })?;
-                    }
-                    if non_gray && is_gray(*key) {
-                        if let Some(d) = (0..list_count)
-                            .map(|j| (li + j) & 1)
-                            .find_map(|l2| defaults[l2].filter(|&d| !is_gray(d)))
-                        {
-                            *key = d;
-                        }
-                    }
-                }
-            }
-            slice_gray = l0.iter().chain(&l1).any(|&k| is_gray(k));
+            repair_list(&mut l0, defaults[0], |k| k)?;
+            repair_list(&mut l1, defaults[1], |k| k)?;
 
             // §8.4.2.1 — resolve each unit key: a complementary-pair
             // unit materialises the full-height reference frame by
@@ -1873,12 +1794,6 @@ impl H264CodecDecoder {
 
             (l0, l1)
         };
-        if list_count == 0 {
-            in_progress.gray = false;
-            self.non_gray = true;
-        } else {
-            in_progress.gray = slice_gray;
-        }
 
         // §8.4.* — pixel reconstruction into the in-progress picture.
         // Stamp the current picture's POC + frame_num so §8.4.1.2.3
@@ -2267,7 +2182,6 @@ impl H264CodecDecoder {
             any_slice_succeeded: _,
             ft,
             entry,
-            gray,
         } = in_progress;
 
         // §8.4.1.2.3 temporal direct needs the colocated block's MVs
@@ -2280,7 +2194,6 @@ impl H264CodecDecoder {
         if ft.is_none() {
             snapshot_grid_into_picture(&mut pic, &grid);
         }
-        pic.gray = gray;
 
         // Frame threading — the decoder keeps the picture's metadata and
         // motion (`pic`, now without samples: its reference-store entry
@@ -2448,9 +2361,9 @@ impl H264CodecDecoder {
             if let (Some(planes), Some(ft)) = (&ft_planes, self.ft.as_mut()) {
                 ft.slots.insert(current_entry.dpb_key, planes.clone());
             }
-            let marked_frame_num = current_entry.frame_num;
+            // MMCO 5 has already renumbered the stored picture to zero.
+            self.previous_reference = Some(current_entry.frame_num);
             self.dpb_entries.push(current_entry);
-            self.prune_invalid_gaps(marked_frame_num, &sps);
             // §8.2.5 — pictures the marking pass just evicted can never
             // be referenced again; release their samples so store
             // memory stays bounded by the DPB size (round 430: the
@@ -2467,12 +2380,6 @@ impl H264CodecDecoder {
             } else {
                 0
             };
-            // MMCO 5 renumbers the picture to frame_num 0 (FFmpeg sets
-            // `h->poc.frame_num` to 0, h264_refs.c), so the next picture's
-            // gap check counts from 0.
-            if mmco5_triggered {
-                self.ff_prev_frame_num = 0;
-            }
         }
 
         // `time_base` was previously stamped onto the VideoFrame for
@@ -2711,77 +2618,41 @@ impl H264CodecDecoder {
         if let Some(ft) = self.ft.as_mut() {
             ft.slots.retain(|k, _| live.contains(k));
         }
-        self.invalid_gap_keys.retain(|k| live.contains(k));
     }
 
-    /// FFmpeg's frame_num gap handling (2da55bf h264_slice.c
-    /// `h264_field_start`, lines 1450-1466 and 1525-1601), before every
-    /// non-IDR picture:
-    ///
-    /// * a gap longer than `max_num_ref_frames` is shortened to the frames
-    ///   the sliding window would keep;
-    /// * each missing frame_num becomes a short-term reference frame, by
-    ///   the sliding window: a copy of the newest short-term reference
-    ///   (its POC + 2; FFmpeg's error concealment), or with none, a gray
-    ///   frame (POC [`GRAY_GAP_POC`]), gray-flagged only while nothing has
-    ///   recovered;
-    /// * none is made while a first field waits for its pair;
-    /// * when the SPS does not allow gaps, the gap frames are
-    ///   `invalid_gap` ([`Self::prune_invalid_gaps`]).
-    fn conceal_frame_num_gap(&mut self, sps: &Sps, frame_num: u32) {
-        let max = 1i32 << (sps.log2_max_frame_num_minus4 + 4);
-        let frame_num = frame_num as i32;
-        let ref_frame_count = sps.max_num_ref_frames as i32;
-        let mut prev = self.ff_prev_frame_num;
-        if frame_num != prev {
-            let mut unwrapped = prev;
-            if unwrapped > frame_num {
-                unwrapped -= max;
-            }
-            if frame_num - unwrapped > ref_frame_count {
-                unwrapped = frame_num - ref_frame_count - 1;
-                if unwrapped < 0 {
-                    unwrapped += max;
-                }
-                prev = unwrapped;
-            }
+    /// §8.2.5.2 — infer only the suffix that fits the reference window.
+    /// A missing picture never enters the output queue. Give each number
+    /// its own marking, but share one immutable prediction source: hold
+    /// the most recent complete frame on loss, or use §D.2.8's midpoint
+    /// samples on random access. No pixel copy per missing frame.
+    fn infer_missing_references(&mut self, sps: &Sps, number: u32) {
+        let modulus = 1u32 << (sps.log2_max_frame_num_minus4 + 4);
+        let mask = modulus - 1;
+        let limit = sps.max_num_ref_frames.min(mask);
+        let missing = match self.previous_reference {
+            Some(last) => (number.wrapping_sub(last) & mask).saturating_sub(1),
+            None if self.recovery.announced() => limit,
+            None => number,
+        };
+        let count = missing.min(limit);
+        if count == 0 || self.pending_field.is_some() {
+            return;
         }
-        let gaps_allowed = sps.gaps_in_frame_num_value_allowed_flag;
-        let first_field_waiting = self.pending_field.is_some();
-        while frame_num != prev && !first_field_waiting && frame_num != (prev + 1) % max {
-            // A gap copies complete samples, not a frame-threaded shell.
-            self.ft_materialize();
-            // FFmpeg's `short_ref[0]` before this gap frame joins.
-            let newest = self.newest_short_term_frame(sps);
-            prev = (prev + 1) % max;
-            let gap_frame_num = prev as u32;
-            ref_list::sliding_window_marking(
-                &mut self.dpb_entries,
-                sps.max_num_ref_frames,
-                gap_frame_num,
-                max as u32,
-                None,
-            );
-            self.dpb_entries.retain(|e| e.is_any_field_ref());
-            let (mut pic, poc) = match newest {
-                Some((pic, poc)) => (pic, poc.saturating_add(2)),
-                None => {
-                    let mut pic = gray_picture(
-                        sps.pic_width_in_mbs() * 16,
-                        sps.frame_height_in_mbs() * 16,
-                        sps.chroma_array_type(),
-                        sps.bit_depth_luma_minus8 + 8,
-                        sps.bit_depth_chroma_minus8 + 8,
-                    );
-                    pic.gray = !self.recovery.presenting();
-                    (pic, GRAY_GAP_POC)
-                }
-            };
-            pic.frame_num = gap_frame_num;
-            pic.pic_order_cnt = poc;
+
+        let source = self.concealment_source(sps);
+        let first_poc = if source.gray {
+            -2 * count as i32
+        } else {
+            source.pic_order_cnt.saturating_add(2)
+        };
+        for i in 0..count {
+            let frame_num = number.wrapping_sub(count - i) & mask;
+            ref_list::sliding_window_marking(&mut self.dpb_entries, limit, frame_num, modulus, None);
+            self.dpb_entries.retain(DpbEntry::is_any_field_ref);
+            let poc = first_poc.saturating_add(2 * i as i32);
             let key = self.mint_dpb_key();
             let mut entry = DpbEntry {
-                frame_num: gap_frame_num,
+                frame_num,
                 top_field_order_cnt: poc,
                 bottom_field_order_cnt: poc,
                 pic_order_cnt: poc,
@@ -2793,82 +2664,60 @@ impl H264CodecDecoder {
             };
             entry.sync_field_markings();
             self.dpb_entries.push(entry);
-            self.ref_store.insert(key, pic);
-            if !gaps_allowed {
-                self.invalid_gap_keys.insert(key);
+            self.ref_store.insert_shared(key, Arc::clone(&source));
+        }
+        self.prune_ref_store();
+        let last = number.wrapping_sub(1) & mask;
+        self.previous_reference = Some(last);
+        self.poc_state.prev_frame_num = last;
+    }
+
+    fn concealment_source(&mut self, sps: &Sps) -> Arc<Picture> {
+        if !self.dpb_entries.is_empty() {
+            self.ft_materialize();
+            let (units, pairs) = ref_list::collapse_field_pairs(&self.dpb_entries);
+            if let Some(unit) = units.iter().rev().find(|u| u.marking == RefMarking::ShortTerm) {
+                if let Some(pair) = pairs.iter().find(|p| p.unit_key == unit.dpb_key) {
+                    if let (Some(top), Some(bottom)) = (
+                        self.ref_store.get_by_key(pair.top_key),
+                        self.ref_store.get_by_key(pair.bottom_key),
+                    ) {
+                        let mut frame = interleave_fields(top, bottom);
+                        frame.pic_order_cnt = unit.pic_order_cnt;
+                        frame.gray = top.gray && bottom.gray;
+                        return Arc::new(frame);
+                    }
+                } else if let Some(frame) = self.ref_store.get_arc(unit.dpb_key) {
+                    return frame;
+                }
             }
-            self.prune_invalid_gaps(gap_frame_num, sps);
-            self.prune_ref_store();
         }
-        // FFmpeg keeps one `prev_frame_num`, which POC types 1 and 2 read.
-        if prev >= 0 && prev != self.ff_prev_frame_num {
-            self.poc_state.prev_frame_num = prev as u32;
-        }
-    }
-
-    /// FFmpeg's `short_ref[0]` as a whole frame: the newest short-term
-    /// reference (a frame, or a field pair interleaved) and its POC, when
-    /// its size and sample format are the current SPS's.
-    fn newest_short_term_frame(&self, sps: &Sps) -> Option<(Picture, i32)> {
-        let entry = self
-            .dpb_entries
-            .iter()
-            .rev()
-            .find(|e| e.any_field_is(RefMarking::ShortTerm))?;
-        let (pic, poc) = if entry.structure.is_field() {
-            let partner = self.dpb_entries.iter().find(|d| {
-                d.structure.is_field()
-                    && d.frame_num == entry.frame_num
-                    && d.structure.is_bottom() != entry.structure.is_bottom()
-            })?;
-            let (top, bottom) = if entry.structure.is_bottom() {
-                (partner, entry)
-            } else {
-                (entry, partner)
-            };
-            let (top_pic, bottom_pic) = (
-                self.ref_store.get_by_key(top.dpb_key)?,
-                self.ref_store.get_by_key(bottom.dpb_key)?,
-            );
-            let mut pic = interleave_fields(top_pic, bottom_pic);
-            pic.gray = top_pic.gray || bottom_pic.gray;
-            (pic, top.pic_order_cnt.min(bottom.pic_order_cnt))
-        } else {
-            (
-                self.ref_store.get_by_key(entry.dpb_key)?.clone(),
-                entry.pic_order_cnt,
-            )
-        };
-        let same_format = pic.width_in_samples == sps.pic_width_in_mbs() * 16
-            && pic.height_in_samples == sps.frame_height_in_mbs() * 16
-            && pic.chroma_array_type == sps.chroma_array_type()
-            && pic.bit_depth_luma == sps.bit_depth_luma_minus8 + 8
-            && pic.bit_depth_chroma == sps.bit_depth_chroma_minus8 + 8;
-        same_format.then_some((pic, poc))
-    }
-
-    /// h264_refs.c 795-801: after each marking, a gap frame FFmpeg marked
-    /// `invalid_gap` stops being a reference once its frame_num is more
-    /// than `max_num_ref_frames` behind the marked picture's.
-    fn prune_invalid_gaps(&mut self, current_frame_num: u32, sps: &Sps) {
-        let mask = (1u32 << (sps.log2_max_frame_num_minus4 + 4)) - 1;
-        let keys = &self.invalid_gap_keys;
-        self.dpb_entries.retain(|e| {
-            !(keys.contains(&e.dpb_key)
-                && e.any_field_is(RefMarking::ShortTerm)
-                && (current_frame_num.wrapping_sub(e.frame_num) & mask) > sps.max_num_ref_frames)
-        });
+        Arc::new(gray_picture(
+            sps.pic_width_in_mbs() * 16,
+            sps.frame_height_in_mbs() * 16,
+            sps.chroma_array_type(),
+            sps.bit_depth_luma_minus8 + 8,
+            sps.bit_depth_chroma_minus8 + 8,
+        ))
     }
 }
 
-/// The POC of a gray gap frame. FFmpeg leaves it 0 while its own POCs
-/// count from 65536 after an IDR picture or a flush, so it sorts before
-/// every decoded picture; here POCs count from 0, so a value far below
-/// them keeps that order.
-const GRAY_GAP_POC: i32 = i32::MIN / 2;
+fn repair_list<T: Copy>(
+    list: &mut [T],
+    mut previous: Option<T>,
+    key: impl Fn(T) -> u32,
+) -> Result<()> {
+    for entry in list {
+        if key(*entry) == u32::MAX {
+            *entry = previous.ok_or_else(|| Error::invalid("h264: no usable reference"))?;
+        } else {
+            previous = Some(*entry);
+        }
+    }
+    Ok(())
+}
 
-/// A gap frame with no reference to copy: every sample `2^(bit_depth - 1)`,
-/// FFmpeg's `color_frame` (h264_slice.c).
+/// §D.2.8 NOTE 3 — neutral samples, with no colocated motion.
 fn gray_picture(
     width_samples: u32,
     height_samples: u32,
@@ -2888,6 +2737,7 @@ fn gray_picture(
     p.luma.fill(grey_y);
     p.cb.fill(grey_c);
     p.cr.fill(grey_c);
+    p.gray = true;
     p
 }
 
@@ -3770,10 +3620,7 @@ impl H264CodecDecoder {
         self.next_dpb_key = 0;
         self.prev_had_mmco5 = false;
         self.prev_reference_top_foc = 0;
-        // ff_h264_flush_change / h264_decode_flush.
-        self.ff_prev_frame_num = -1;
-        self.non_gray = false;
-        self.invalid_gap_keys.clear();
+        self.previous_reference = None;
         self.sequence_geometry = None;
         // Drop any picture currently being assembled — reset implies we
         // discard in-flight state, not deliver it.
@@ -4688,7 +4535,6 @@ mod tests {
             any_slice_succeeded: true,
             ft: None,
             entry: nut == 5,
-            gray: false,
         });
     }
 
@@ -5499,11 +5345,8 @@ mod tests {
     /// frame_num gap fill must stay memory-bounded. A hostile stream
     /// can declare MaxFrameNum = 2^16 and jump `frame_num` by tens of
     /// thousands; a gap loop allocating a picture per missing frame_num
-    /// is an unbounded allocation driven by a few input bytes. FFmpeg
-    /// shortens the gap to the `max_num_ref_frames` frames the sliding
-    /// window keeps, and the store holds exactly the DPB's pictures. With
-    /// nothing to copy, the first gap frame is gray and the next ones copy
-    /// it, two POCs on each.
+    /// is an unbounded allocation driven by a few input bytes. Only
+    /// retained references need identities, and all can share samples.
     #[test]
     fn frame_num_gap_fill_is_memory_bounded() {
         use crate::sps::Sps;
@@ -5541,33 +5384,61 @@ mod tests {
         };
 
         let mut dec = H264CodecDecoder::new(CodecId::new("h264"));
-        dec.ff_prev_frame_num = 0;
-        dec.conceal_frame_num_gap(&sps, 40_000);
+        dec.previous_reference = Some(0);
+        dec.infer_missing_references(&sps, 40_000);
 
         // Only the newest `max_num_ref_frames` gap frames are made.
         assert_eq!(dec.dpb_entries.len(), 3);
         let frame_nums: Vec<u32> = dec.dpb_entries.iter().map(|e| e.frame_num).collect();
         assert_eq!(frame_nums, vec![39_997, 39_998, 39_999]);
         let pocs: Vec<i32> = dec.dpb_entries.iter().map(|e| e.pic_order_cnt).collect();
-        assert_eq!(pocs, vec![GRAY_GAP_POC, GRAY_GAP_POC + 2, GRAY_GAP_POC + 4]);
+        assert!(pocs.windows(2).all(|w| w[1] - w[0] == 2));
+        assert!(pocs[2] < 0);
 
-        // The store holds sample buffers for exactly those entries.
+        // Only one frame of samples for the entire jump.
         assert_eq!(dec.ref_picture_count(), 3);
+        let first = dec.ref_store.get_by_key(dec.dpb_entries[0].dpb_key).unwrap();
         for e in &dec.dpb_entries {
             let pic = dec.ref_store.get_by_key(e.dpb_key).expect("stored");
+            assert!(std::ptr::eq(first, pic));
             assert!(pic.gray, "nothing has recovered: the gap frames are gray");
             assert!(pic.luma.to_i32_vec().iter().all(|&v| v == 128));
         }
 
-        // FFmpeg's single `prev_frame_num` also feeds POC types 1 and 2.
+        // POC types 1 and 2 count the inferred frames too.
         assert_eq!(dec.poc_state.prev_frame_num, 39_999);
 
         // A second gap right after keeps the bound.
-        dec.ff_prev_frame_num = 40_000;
-        dec.conceal_frame_num_gap(&sps, 40_010);
+        dec.previous_reference = Some(40_000);
+        dec.infer_missing_references(&sps, 40_010);
 
         assert_eq!(dec.dpb_entries.len(), 3);
         assert_eq!(dec.ref_picture_count(), 3);
+    }
+
+    #[test]
+    fn gap_across_wrap_does_not_repeat_on_disposable_pictures() {
+        let mut sps = test_sps();
+        sps.log2_max_frame_num_minus4 = 0;
+        sps.max_num_ref_frames = 3;
+        let mut dec = H264CodecDecoder::new(CodecId::new("h264"));
+        dec.previous_reference = Some(14);
+        dec.infer_missing_references(&sps, 1);
+        assert_eq!(
+            dec.dpb_entries.iter().map(|e| e.frame_num).collect::<Vec<_>>(),
+            [15, 0]
+        );
+        let next = dec.next_dpb_key;
+        dec.infer_missing_references(&sps, 1);
+        assert_eq!(dec.next_dpb_key, next);
+    }
+
+    #[test]
+    fn missing_list_slots_keep_the_nearest_valid_prediction() {
+        let mut list = [u32::MAX, 8, u32::MAX, 2, u32::MAX];
+        repair_list(&mut list, Some(5), |k| k).unwrap();
+        assert_eq!(list, [5, 8, 8, 2, 2]);
+        assert!(repair_list(&mut [u32::MAX], None, |k| k).is_err());
     }
 
     /// x264's avcC for `bframes=2` (High, VUI `max_num_reorder_frames` 2):

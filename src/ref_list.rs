@@ -822,9 +822,7 @@ pub fn init_ref_pic_lists_b_field(
 /// Implementation notes:
 ///  - picNumLXPred is initialised to `CurrPicNum` and updated after
 ///    each short-term modification (§8.2.4.3.1).
-///  - The temporary "length + 1" trick from the spec is reproduced
-///    here: we push the new entry, shift tail entries, then truncate
-///    back to `num_active`.
+///  - Move a selected entry into place within the active list.
 ///  - `u32::MAX` is used as the sentinel for "no reference picture".
 pub fn modify_ref_pic_list(
     list: &mut Vec<u32>,
@@ -911,21 +909,7 @@ pub fn modify_ref_pic_list(
                     .map(|e| e.dpb_key)
                     .unwrap_or(u32::MAX);
 
-                splice_into_list(list, ref_idx_lx, num_active as usize, target_key, |k| {
-                    // PicNumF filter — for this routine, the
-                    // "short-term matching" path should skip the
-                    // entry we just inserted. An entry that isn't
-                    // marked short-term gets PicNumF = MaxPicNum
-                    // (per §8.2.4.3.1), which won't equal any
-                    // short-term picNumLX — so we only need to
-                    // suppress re-matching the same dpb_key. The
-                    // spec uses the "PicNumF(RefPicListX[cIdx]) !=
-                    // picNumLX" test; we implement the equivalent
-                    // "dbp_key != target" check because an entry
-                    // at a new list index corresponds to exactly
-                    // one DPB pic per our mapping.
-                    k != target_key
-                });
+                select_reference(list, ref_idx_lx, target_key, u32::MAX);
                 ref_idx_lx += 1;
             }
             RplmOp::LongTerm(long_term_pic_num) => {
@@ -940,63 +924,26 @@ pub fn modify_ref_pic_list(
                     .map(|e| e.dpb_key)
                     .unwrap_or(u32::MAX);
 
-                splice_into_list(list, ref_idx_lx, num_active as usize, target_key, |k| {
-                    k != target_key
-                });
+                select_reference(list, ref_idx_lx, target_key, u32::MAX);
                 ref_idx_lx += 1;
             }
         }
     }
 }
 
-/// Common helper for §8.2.4.3.1 eq. 8-37 and §8.2.4.3.2 eq. 8-38 —
-/// shift entries right from `ref_idx_lx`, insert `target_key`, then
-/// drop any existing occurrence of `target_key` further along in the
-/// list (the `filter_retain` predicate picks which entries survive
-/// the compact step).
-///
-/// The spec temporarily extends the list length by 1 during the
-/// procedure and truncates back to `num_active` at the end; we emulate
-/// that by working on a temporary vec.
-///
-/// A modification naming a picture the DPB does not hold (`target_key`
-/// is the sentinel) only clears entry `ref_idx_lx`, nothing shifts: FFmpeg
-/// 2da55bf `ff_h264_build_ref_list` ("reference picture missing during
-/// reorder"), whose default reference then fills the entry.
-fn splice_into_list<F>(
-    list: &mut Vec<u32>,
-    ref_idx_lx: usize,
-    num_active: usize,
-    target_key: u32,
-    filter_retain: F,
-) where
-    F: Fn(u32) -> bool,
-{
-    if ref_idx_lx >= num_active {
+/// §8.2.4.3 — only move the suffix up to the selected picture, or
+/// discard the last slot when the picture was outside the active list.
+/// The unscheduled suffix of the initial list has no duplicate pictures.
+fn select_reference<T: Copy + Eq>(list: &mut [T], index: usize, target: T, missing: T) {
+    if index >= list.len() {
         return;
     }
-    if target_key == u32::MAX {
-        list[ref_idx_lx] = u32::MAX;
-        return;
+    let suffix = &mut list[index..];
+    if target != missing {
+        let n = suffix.iter().position(|&v| v == target).unwrap_or(suffix.len() - 1);
+        suffix.copy_within(..n, 1);
     }
-    // Temporary "one element longer" vec per the spec's pseudo-code.
-    let mut tmp: Vec<u32> = Vec::with_capacity(num_active + 1);
-    // Copy [0 .. ref_idx_lx] unchanged.
-    tmp.extend_from_slice(&list[..ref_idx_lx]);
-    // Insert the target.
-    tmp.push(target_key);
-    // Append the rest, filtering out the duplicate of target_key.
-    for &k in &list[ref_idx_lx..] {
-        if filter_retain(k) {
-            tmp.push(k);
-        }
-    }
-    // Re-pad / truncate to num_active.
-    while tmp.len() < num_active {
-        tmp.push(u32::MAX);
-    }
-    tmp.truncate(num_active);
-    *list = tmp;
+    suffix[0] = target;
 }
 
 /// Sentinel "no reference picture" entry for a field list.
@@ -1088,12 +1035,12 @@ pub fn modify_ref_pic_list_field(
                     max_frame_num,
                     current_bottom,
                 );
-                splice_field_into_list(list, ref_idx_lx, num_active as usize, target);
+                select_reference(list, ref_idx_lx, target, no_ref_field());
                 ref_idx_lx += 1;
             }
             RplmOp::LongTerm(long_term_pic_num) => {
                 let target = find_field_long_term(dpb, long_term_pic_num as i32, current_bottom);
-                splice_field_into_list(list, ref_idx_lx, num_active as usize, target);
+                select_reference(list, ref_idx_lx, target, no_ref_field());
                 ref_idx_lx += 1;
             }
         }
@@ -1146,41 +1093,6 @@ fn find_field_long_term(
         }
     }
     no_ref_field()
-}
-
-/// §8.2.4.3.1 eq. 8-37 / §8.2.4.3.2 eq. 8-38 for field lists — shift
-/// entries right from `ref_idx_lx`, insert the `target` field, then drop
-/// any later occurrence of the identical `(dpb_key, parity)` field. A
-/// field is uniquely identified by `(dpb_key, parity)`, so the
-/// `PicNumF`/`LongTermPicNumF` "!= picNumLX" compaction reduces to "drop
-/// the duplicate of the just-inserted field".
-fn splice_field_into_list(
-    list: &mut Vec<RefFieldEntry>,
-    ref_idx_lx: usize,
-    num_active: usize,
-    target: RefFieldEntry,
-) {
-    if ref_idx_lx >= num_active {
-        return;
-    }
-    // A missing picture only clears the entry (see `splice_into_list`).
-    if target.dpb_key == u32::MAX {
-        list[ref_idx_lx] = target;
-        return;
-    }
-    let mut tmp: Vec<RefFieldEntry> = Vec::with_capacity(num_active + 1);
-    tmp.extend_from_slice(&list[..ref_idx_lx]);
-    tmp.push(target);
-    for &e in &list[ref_idx_lx..] {
-        if e != target {
-            tmp.push(e);
-        }
-    }
-    while tmp.len() < num_active {
-        tmp.push(no_ref_field());
-    }
-    tmp.truncate(num_active);
-    *list = tmp;
 }
 
 // ---------------------------------------------------------------------

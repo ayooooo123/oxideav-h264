@@ -159,7 +159,11 @@ impl RefPicStore {
 
     /// Insert (or replace) the picture stored at `key`.
     pub fn insert(&mut self, key: u32, pic: Picture) {
-        self.pictures.insert(key, Arc::new(pic));
+        self.insert_shared(key, Arc::new(pic));
+    }
+
+    pub(crate) fn insert_shared(&mut self, key: u32, pic: Arc<Picture>) {
+        self.pictures.insert(key, pic);
     }
 
     /// The shared handle of the picture stored at `key`.

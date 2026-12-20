@@ -70,8 +70,8 @@ impl Recovery {
         self.presenting
     }
 
-    pub fn presenting(&self) -> bool {
-        self.presenting
+    pub fn announced(&self) -> bool {
+        self.count.is_some()
     }
 }
 
