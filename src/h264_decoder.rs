@@ -2425,6 +2425,7 @@ impl H264CodecDecoder {
                 samples.cb = std::mem::take(&mut pic.cb);
                 samples.cr = std::mem::take(&mut pic.cr);
                 let planes = Arc::new(SharedPlanes::new(
+                    is_reference,
                     samples.width_in_samples as usize,
                     samples.height_in_samples as usize,
                     samples.chroma_width() as usize,
@@ -2479,7 +2480,7 @@ impl H264CodecDecoder {
         // converted now so the picture itself can move into the
         // reference store instead of being copied.
         let mut early_vf = if ft_planes.is_none() && !first_header.field_pic_flag {
-            Some(picture_to_video_frame(&pic, pts, sps.frame_crop_margins()))
+            Some(picture_to_video_frame(&mut pic, pts, sps.frame_crop_margins(), is_reference))
         } else {
             None
         };
@@ -2567,7 +2568,7 @@ impl H264CodecDecoder {
                 pic.frame_num = 0;
             }
 
-            let stored = if early_vf.is_some() {
+            let stored = if !first_header.field_pic_flag {
                 std::mem::replace(&mut pic, Picture::new(0, 0, 0, 8, 8))
             } else {
                 pic.clone()
@@ -2725,7 +2726,7 @@ impl H264CodecDecoder {
             (Some(planes), _) => OutPic::Pending(planes.clone()),
             (None, Some((vf, _, _))) => OutPic::Ready(vf),
             (None, None) => {
-                OutPic::Ready(picture_to_video_frame(&pic, pts, sps.frame_crop_margins()).0)
+                OutPic::Ready(picture_to_video_frame(&mut pic, pts, sps.frame_crop_margins(), false).0)
             }
         };
         let entry = OutputEntry {
@@ -2770,12 +2771,12 @@ impl H264CodecDecoder {
                 } else {
                     (&prev.pic, &field.pic)
                 };
-                let frame = interleave_fields(top, bottom);
+                let mut frame = interleave_fields(top, bottom);
                 // §8.2.1 eq. 8-1 — PicOrderCnt(frame) =
                 // Min(TopFieldOrderCnt, BottomFieldOrderCnt).
                 let frame_poc = prev.field_poc.min(field.field_poc);
                 let frame_pts = prev.pts.or(field.pts);
-                let (frame, width, height) = picture_to_video_frame(&frame, frame_pts, field.crop);
+                let (frame, width, height) = picture_to_video_frame(&mut frame, frame_pts, field.crop, false);
                 let entry = OutputEntry {
                     picture: OutputPicture {
                         frame: OutPic::Ready(frame),
@@ -2804,10 +2805,10 @@ impl H264CodecDecoder {
     /// pushed through the §C.4 output DPB in POC order. Used when a field
     /// cannot be paired (sequence boundary, or a non-complementary
     /// successor field).
-    fn emit_unpaired_field(&mut self, field: PendingField) {
+    fn emit_unpaired_field(&mut self, mut field: PendingField) {
         // A lone field is half the frame's height: the vertical
         // cropping margins shrink with it.
-        let (frame, width, height) = picture_to_video_frame(&field.pic, field.pts, field.crop.for_field());
+        let (frame, width, height) = picture_to_video_frame(&mut field.pic, field.pts, field.crop.for_field(), false);
         let entry = OutputEntry {
             picture: OutputPicture {
                 frame: OutPic::Ready(frame),
@@ -3533,6 +3534,9 @@ impl Decoder for H264CodecDecoder {
         if let Some(ft) = self.ft.as_mut() {
             ft.queue.clear();
             ft.queued_slices = 0;
+            // Reset discards the DPB. Don't reassemble its bands just to drop them.
+            // In-flight jobs hold their own reference arcs until they finish.
+            ft.slots.clear();
         }
         self.pending_sd = None;
         self.in_progress = None;
@@ -3830,7 +3834,12 @@ impl H264CodecDecoder {
                     }
                 }
                 reconstruct::ft_motion_stage(&mut ftp.works, &samples, &mut grid);
-                planes.set_motion(crate::picture::MotionGrids::from_grid(&grid));
+                // Only reference pictures enter ft.slots. Disposable pictures
+                // need their final output, but no motion snapshot or band copies.
+                let publish = (planes.bands() != 0).then_some(planes.as_ref());
+                if let Some(reference) = publish {
+                    reference.set_motion(crate::picture::MotionGrids::from_grid(&grid));
+                }
                 let db = deblock.map(|(alpha_off, beta_off)| crate::frame_thread::FtDeblock {
                     alpha_off,
                     beta_off,
@@ -3843,11 +3852,11 @@ impl H264CodecDecoder {
                     &mut grid,
                     &ftp.works,
                     db,
-                    Some(&planes),
+                    publish,
                 ) {
                     drop(ftp);
                     drop(grid);
-                    let vf = picture_to_video_frame(&samples, pts, crop).0;
+                    let vf = picture_to_video_frame(&mut samples, pts, crop, false).0;
                     planes.finish(Some(vf));
                 } else {
                     planes.abort();
@@ -3857,7 +3866,7 @@ impl H264CodecDecoder {
     }
 
     fn send_packet_nals(&mut self, packet: &Packet) -> Result<()> {
-        let data = packet.data.clone();
+        let data = packet.data.as_slice();
         match self.length_size {
             Some(n) => {
                 // AVCC framing — walk length-prefixed NAL units and
@@ -3896,7 +3905,7 @@ impl H264CodecDecoder {
                 // borrow ends before we recurse into handle_event
                 // (which re-borrows self.driver to read active_sps /
                 // pps).
-                let events: Vec<_> = self.driver.process_annex_b(&data).collect();
+                let events: Vec<_> = self.driver.process_annex_b(data).collect();
                 for ev in events {
                     match ev {
                         Ok(ev) => self.dispatch_event(ev),
@@ -4069,7 +4078,14 @@ fn interleave_fields(top: &Picture, bottom: &Picture) -> Picture {
 /// The slim `VideoFrame` shape only carries `pts` + `planes`; the
 /// visible size this returns alongside the frame and its queued [`OutShape`]
 /// reach the caller together through [`Decoder::output_params`].
-fn picture_to_video_frame(pic: &Picture, pts: Option<i64>, crop: FrameCropMargins) -> (VideoFrame, u32, u32) {
+/// `keep_samples` preserves the planes for a serial decoder's reference store.
+/// Worker jobs already published every band a later picture can read.
+fn picture_to_video_frame(
+    pic: &mut Picture,
+    pts: Option<i64>,
+    crop: FrameCropMargins,
+    keep_samples: bool,
+) -> (VideoFrame, u32, u32) {
     let w = pic.width_in_samples as usize;
     let h = pic.height_in_samples as usize;
     let cw = pic.chroma_width() as usize;
@@ -4106,7 +4122,7 @@ fn picture_to_video_frame(pic: &Picture, pts: Option<i64>, crop: FrameCropMargin
     // whose row stride is `src_stride` samples.
     #[allow(clippy::too_many_arguments)]
     fn pack(
-        src: &Samples,
+        src: &mut Samples,
         src_stride: usize,
         x0: usize,
         y0: usize,
@@ -4114,6 +4130,7 @@ fn picture_to_video_frame(pic: &Picture, pts: Option<i64>, crop: FrameCropMargin
         rect_h: usize,
         wide: bool,
         max: i32,
+        keep_samples: bool,
     ) -> Vec<u8> {
         let stride = src_stride.max(1);
         let rows = src.len() / stride;
@@ -4121,6 +4138,20 @@ fn picture_to_video_frame(pic: &Picture, pts: Option<i64>, crop: FrameCropMargin
         let x0 = x0.min(x1);
         let row_range = |r: usize| r * stride + x0..r * stride + x1;
         let rows_out = rows.saturating_sub(y0).min(rect_h);
+        if !keep_samples && !wide && x0 == 0 && y0 == 0 && x1 == stride
+            && let Samples::U8(v) = src
+        {
+            // Includes the common 1088-line coded frame with 1080 visible lines.
+            v.truncate(rows_out * stride);
+            return std::mem::take(v);
+        }
+        if wide && let Samples::U16(v) = src {
+            let mut words = Vec::with_capacity(rows_out * (x1 - x0));
+            for r in y0..y0 + rows_out {
+                words.extend(v[row_range(r)].iter().map(|&s| s.min(max as u16).to_le_bytes()));
+            }
+            return words.into_flattened();
+        }
         let mut out = Vec::with_capacity(rect_w * rect_h * if wide { 2 } else { 1 });
         match src.as_ref() {
             // An 8-bit plane stores its output bytes already: whole
@@ -4143,34 +4174,25 @@ fn picture_to_video_frame(pic: &Picture, pts: Option<i64>, crop: FrameCropMargin
             }
             SamplesRef::U16(v) => {
                 for r in y0..y0 + rows_out {
-                    let row = &v[row_range(r)];
-                    if wide {
-                        for &s in row {
-                            out.extend_from_slice(&((s as i32).min(max) as u16).to_le_bytes());
-                        }
-                    } else {
-                        out.extend(row.iter().map(|&s| s.min(255) as u8));
-                    }
+                    out.extend(v[row_range(r)].iter().map(|&s| s.min(255) as u8));
                 }
             }
         }
         out
     }
 
-    let luma_data = pack(&pic.luma, w, left, top, out_w, out_h, luma_wide, luma_max);
+    let luma_data = pack(&mut pic.luma, w, left, top, out_w, out_h, luma_wide, luma_max, keep_samples);
     let luma_stride = if luma_wide { out_w * 2 } else { out_w };
-    let mut planes = vec![VideoPlane {
-        stride: luma_stride,
-        data: luma_data,
-    }];
+    let mut planes = Vec::with_capacity(if pic.chroma_array_type == 0 { 1 } else { 3 });
+    planes.push(VideoPlane { stride: luma_stride, data: luma_data });
     if pic.chroma_array_type != 0 {
         let (cx, cy) = (left / sub_w, top / sub_h);
         let (ow, oh) = (out_w / sub_w, out_h / sub_h);
         let chroma_stride = if chroma_wide { ow * 2 } else { ow };
-        for src in [&pic.cb, &pic.cr] {
+        for src in [&mut pic.cb, &mut pic.cr] {
             planes.push(VideoPlane {
                 stride: chroma_stride,
-                data: pack(src, cw, cx, cy, ow, oh, chroma_wide, chroma_max),
+                data: pack(src, cw, cx, cy, ow, oh, chroma_wide, chroma_max, keep_samples),
             });
         }
     }
@@ -5630,7 +5652,7 @@ mod tests {
             top: 2,
             bottom: 6,
         };
-        let (vf, width, height) = picture_to_video_frame(&pic, Some(1), crop);
+        let (vf, width, height) = picture_to_video_frame(&mut pic, Some(1), crop, false);
         assert_eq!((width, height), (26, 24));
         assert_eq!(vf.planes.len(), 3);
         let (w, h) = (26usize, 24usize);
@@ -5656,6 +5678,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bottom_crop_preserves_reference_rows_and_transfers_disposable_samples() {
+        let mut pic = Picture::new(32, 32, 1, 8, 8);
+        pic.luma.fill_with(|i| (i / 32) as i32);
+        pic.cb.fill_with(|i| (i / 16 + 50) as i32);
+        pic.cr.fill_with(|i| (i / 16 + 90) as i32);
+        let crop = FrameCropMargins { bottom: 8, ..Default::default() };
+        let (reference, _, _) = picture_to_video_frame(&mut pic, Some(7), crop, true);
+        assert_eq!((pic.luma.len(), pic.cb.len(), pic.cr.len()), (1024, 256, 256));
+        let Samples::U8(y) = &pic.luma else { panic!() };
+        assert_eq!(y[1023], 31);
+        let original = y.as_ptr();
+        let (output, w, h) = picture_to_video_frame(&mut pic, Some(7), crop, false);
+        assert_eq!((w, h, output.pts), (32, 24, Some(7)));
+        assert_eq!(output.planes[0].data.as_ptr(), original);
+        for (i, last) in [23, 61, 101].into_iter().enumerate() {
+            assert_eq!(output.planes[i].data.last(), Some(&last));
+            assert_eq!(output.planes[i].data, reference.planes[i].data);
+        }
+    }
+
     /// A 10-bit picture keeps its two-byte samples inside the window.
     #[test]
     fn cropping_keeps_wide_samples_little_endian() {
@@ -5667,7 +5710,7 @@ mod tests {
             top: 0,
             bottom: 2,
         };
-        let (vf, width, height) = picture_to_video_frame(&pic, None, crop);
+        let (vf, width, height) = picture_to_video_frame(&mut pic, None, crop, false);
         assert_eq!((width, height), (10, 14));
         assert_eq!(vf.planes.len(), 1);
         assert_eq!(vf.planes[0].stride, 20);

@@ -58,13 +58,14 @@ pub struct SharedPlanes {
 
 impl SharedPlanes {
     pub(crate) fn new(
+        is_reference: bool,
         width: usize,
         height: usize,
         chroma_width: usize,
         chroma_height: usize,
         chroma_band_rows: usize,
     ) -> Self {
-        let bands = height.div_ceil(16);
+        let bands = if is_reference { height.div_ceil(16) } else { 0 };
         let mk = || (0..bands).map(|_| OnceLock::new()).collect::<Vec<_>>();
         Self {
             width,
