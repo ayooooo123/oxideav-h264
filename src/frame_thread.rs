@@ -662,7 +662,7 @@ pub(crate) fn run_pixels(
         needs.clear();
         for &(si, ji) in &rows_inter[y] {
             let w = &works[si];
-            w.plan.inter[ji].ref_bands(cat, height, chroma_band_rows, |list, ref_idx, band| {
+            w.plan.inter[ji].ref_bands(&w.plan, cat, height, chroma_band_rows, |list, ref_idx, band| {
                 if let Some(p) = w.refs.ref_planes(list, ref_idx as u32) {
                     let key = p as *const SharedPlanes;
                     match needs.iter_mut().find(|n| n.0 == key) {
@@ -682,6 +682,7 @@ pub(crate) fn run_pixels(
             if let Err(e) = reconstruct::ft_inter_mb(
                 &w.sd,
                 &w.plan.inter[ji],
+                &w.plan,
                 &w.header,
                 &w.sps,
                 &w.pps,

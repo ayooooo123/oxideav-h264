@@ -769,6 +769,7 @@ pub fn reconstruct_slice_no_deblock<R: RefPicProvider>(
     // §8.2.2 — FMO slice group map (round-453).
     let mb_map = crate::mb_address::slice_mb_to_slice_group_map(sps, pps, slice_header);
     let total = slice_data.macroblocks.len();
+    let mut partitions = Vec::new();
     for (idx, mb) in slice_data.macroblocks.iter().enumerate() {
         // §7.4.4 — per-MB mb_field_decoding_flag (shared within an
         // MBAFF pair, `false` for non-MBAFF).
@@ -837,6 +838,7 @@ pub fn reconstruct_slice_no_deblock<R: RefPicProvider>(
                 mb_field_decoding_flag,
                 current_slice_id,
                 sp_si_ctx,
+                &mut partitions,
             )?;
         }
 
@@ -911,9 +913,11 @@ pub(crate) struct InterMbJob {
     mb_y: u32,
     /// §7.4.5 QP_Y of the macroblock.
     qp_y: i32,
-    /// The partitions with their derived (mvL0, mvL1).
-    parts: Vec<(InterPartition, Mv, Mv)>,
+    /// Slice-local range. Offsets stay valid while the motion buffer grows.
+    parts: std::ops::Range<usize>,
 }
+
+type Motion = (InterPartition, Mv, Mv);
 
 /// §8.4.1 — derive and store the motion of every partition of an inter
 /// macroblock without predicting any samples (the motion half of
@@ -928,12 +932,14 @@ fn derive_mb_inter_motion<R: RefPicProvider>(
     pic: &Picture,
     grid: &mut MbGrid,
     current_slice_id: i32,
-) -> Result<Vec<(InterPartition, Mv, Mv)>, ReconstructError> {
+    partitions: &mut Vec<InterPartition>,
+    motion: &mut Vec<Motion>,
+) -> Result<std::ops::Range<usize>, ReconstructError> {
     if let Some(info) = grid.get_mut(mb_addr) {
         info.slice_id = current_slice_id;
         info.mb_field_decoding_flag = false;
     }
-    let partitions = derive_inter_partitions(
+    derive_inter_partitions(
         mb,
         slice_header,
         sps,
@@ -942,11 +948,12 @@ fn derive_mb_inter_motion<R: RefPicProvider>(
         mb_addr,
         grid,
         current_slice_id,
+        partitions,
     )?;
-    let mut out = Vec::with_capacity(partitions.len());
-    for part in partitions {
+    let start = motion.len();
+    for part in partitions.iter() {
         let (mv_l0, mv_l1) = derive_and_store_partition(
-            &part,
+            part,
             mb_addr,
             slice_header,
             ref_pics,
@@ -955,9 +962,9 @@ fn derive_mb_inter_motion<R: RefPicProvider>(
             current_slice_id,
             None,
         );
-        out.push((part, mv_l0, mv_l1));
+        motion.push((*part, mv_l0, mv_l1));
     }
-    Ok(out)
+    Ok(start..motion.len())
 }
 
 /// §8.4.2 + §8.5 — predict and reconstruct the samples of one inter
@@ -967,6 +974,7 @@ fn derive_mb_inter_motion<R: RefPicProvider>(
 fn synth_mb_inter<R: RefPicProvider>(
     mb: &Macroblock,
     job: &InterMbJob,
+    motion: &[Motion],
     chroma_array_type: u32,
     bit_depth_y: u32,
     bit_depth_c: u32,
@@ -990,8 +998,8 @@ fn synth_mb_inter<R: RefPicProvider>(
     let n_c = (mbw_c as usize) * (mbh_c as usize);
     let pred_cb = &mut pred_cb_store[..n_c];
     let pred_cr = &mut pred_cr_store[..n_c];
-    let parts: &[(InterPartition, Mv, Mv)] = &job.parts;
-    let merged = (!parts.is_empty()).then(|| coalesce_partitions(parts));
+    let parts = &motion[job.parts.clone()];
+    let merged = (parts.len() > 1).then(|| coalesce_partitions(parts));
     let parts = match &merged {
         Some((m, n)) => &m[..*n],
         None => parts,
@@ -1128,6 +1136,8 @@ pub fn reconstruct_slice_no_deblock_threaded<R: RefPicProvider + Sync>(
 
     // -------- Pass A: motion + grid, decoding order ----------------
     let mut jobs: Vec<InterMbJob> = Vec::new();
+    let mut partitions = Vec::new();
+    let mut motion = Vec::new();
     let mut intra_mbs: Vec<(usize, u32, i32)> = Vec::new();
     let mut failed: Option<(usize, ReconstructError)> = None;
     let addrs = slice_header.first_mb_in_slice..;
@@ -1152,6 +1162,8 @@ pub fn reconstruct_slice_no_deblock_threaded<R: RefPicProvider + Sync>(
                 pic,
                 grid,
                 current_slice_id,
+                &mut partitions,
+                &mut motion,
             ) {
                 Ok(parts) => {
                     let (mb_x, mb_y) = grid.mb_xy(curr_addr);
@@ -1245,6 +1257,7 @@ pub fn reconstruct_slice_no_deblock_threaded<R: RefPicProvider + Sync>(
     // The first failing job (by decoding order) of each worker.
     let errors: std::sync::Mutex<Option<(usize, ReconstructError)>> = std::sync::Mutex::new(None);
     let workers = threads.min(rows.len());
+    let motion = motion.as_slice();
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let (bands, next, errors, rows, jobs) = (&bands, &next, &errors, &rows, &jobs);
@@ -1264,6 +1277,7 @@ pub fn reconstruct_slice_no_deblock_threaded<R: RefPicProvider + Sync>(
                         if let Err(e) = synth_mb_inter(
                             &mbs[job.idx],
                             job,
+                            motion,
                             chroma_array_type,
                             bit_depth_y,
                             bit_depth_c,
@@ -4906,6 +4920,7 @@ fn reconstruct_mb_inter<R: RefPicProvider>(
     // replaced by the §8.6.1 (non-switching) or §8.6.2 (switching)
     // transform-domain reconstruction.
     sp_si: Option<SpSiCtx>,
+    partitions: &mut Vec<InterPartition>,
 ) -> Result<(), ReconstructError> {
     // §6.4.1 — MB sample origin (MBAFF-aware).
     let (mb_px, mb_py) = mb_sample_origin(grid, mb_addr, mbaff_frame_flag, mb_field_decoding_flag);
@@ -4934,7 +4949,7 @@ fn reconstruct_mb_inter<R: RefPicProvider>(
     }
 
     // -------- Derive inter partitions --------------------------------
-    let partitions = derive_inter_partitions(
+    derive_inter_partitions(
         mb,
         slice_header,
         sps,
@@ -4943,6 +4958,7 @@ fn reconstruct_mb_inter<R: RefPicProvider>(
         mb_addr,
         grid,
         current_slice_id,
+        partitions,
     )?;
 
     // Test-only OXIDEAV_H264_RECON_DEBUG / OXIDEAV_H264_RECON_DEBUG_MB
@@ -4993,17 +5009,6 @@ fn reconstruct_mb_inter<R: RefPicProvider>(
     let pred_cb_slice = &mut pred_cb_store[..n_pred_c];
     let pred_cr_slice = &mut pred_cr_store[..n_pred_c];
 
-    // §6.4.8 — stamp the current MB's slice identity eagerly so that
-    // later partitions' MVpred neighbour lookups (within the same MB)
-    // see this MB as in-slice via `same_slice_at` / `neighbour_from_block`.
-    // §7.4.4 — stamp the field/frame coding eagerly too, so the
-    // §6.4.12.2 MBAFF neighbour probe inside `neighbour_from_block`
-    // reads the correct `currMbFrameFlag` for this in-flight MB.
-    if let Some(info) = grid.get_mut(mb_addr) {
-        info.slice_id = current_slice_id;
-        info.mb_field_decoding_flag = mb_field_decoding_flag;
-    }
-
     // §8.4.2.1 — field MBs in an MBAFF frame reference individual
     // FIELDS of the stored frames; parity of the current field MB is
     // its within-pair position (top MB = top field = even rows).
@@ -5041,7 +5046,7 @@ fn reconstruct_mb_inter<R: RefPicProvider>(
         }
     } else {
         derived_vec.reserve(partitions.len());
-        for part in &partitions {
+        for part in partitions.iter() {
             let (mv_l0, mv_l1) = derive_and_store_partition(
                 part,
                 mb_addr,
@@ -5056,7 +5061,7 @@ fn reconstruct_mb_inter<R: RefPicProvider>(
         }
         &derived_vec[..]
     };
-    let merged = (!derived.is_empty()).then(|| coalesce_partitions(derived));
+    let merged = (derived.len() > 1).then(|| coalesce_partitions(derived));
     let to_predict = match &merged {
         Some((m, n)) => &m[..*n],
         None => derived,
@@ -5551,9 +5556,6 @@ fn coalesce_partitions(
     let first = parts[0];
     let mut out = [first; 16];
     let n_in = parts.len().min(16);
-    if n_in == 1 {
-        return (out, 1);
-    }
     // The partition owning each 4x4 block (raster order).
     let mut owner = [usize::MAX; 16];
     for (i, (p, _, _)) in parts.iter().enumerate() {
@@ -7536,8 +7538,10 @@ fn derive_inter_partitions<R: RefPicProvider>(
     mb_addr: u32,
     grid: &MbGrid,
     current_slice_id: i32,
-) -> Result<Vec<InterPartition>, ReconstructError> {
+    parts: &mut Vec<InterPartition>,
+) -> Result<(), ReconstructError> {
     use MbType::*;
+    parts.clear();
     let pred = mb.mb_pred.as_ref();
     match &mb.mb_type {
         // --- P slices -------------------------------------------------
@@ -7545,7 +7549,7 @@ fn derive_inter_partitions<R: RefPicProvider>(
             // §8.4.1.1 — P_Skip is a 16x16 L0 partition with ref_idx = 0
             // and MVD = (0, 0). The spec-accurate MVs are derived inside
             // derive_partition_mvs via derive_p_skip_mv.
-            Ok(vec![InterPartition {
+            parts.push(InterPartition {
                 x: 0,
                 y: 0,
                 w: 16,
@@ -7558,7 +7562,7 @@ fn derive_inter_partitions<R: RefPicProvider>(
                 mvd_l1: (0, 0),
                 is_skip: true,
                 precomputed_mv: None,
-            }])
+            });
         }
         PL016x16 => {
             let p = pred.ok_or_else(|| {
@@ -7566,7 +7570,7 @@ fn derive_inter_partitions<R: RefPicProvider>(
             })?;
             let r0 = *p.ref_idx_l0.first().unwrap_or(&0) as i8;
             let mvd = p.mvd_l0.first().copied().unwrap_or([0, 0]);
-            Ok(vec![InterPartition {
+            parts.push(InterPartition {
                 x: 0,
                 y: 0,
                 w: 16,
@@ -7579,7 +7583,7 @@ fn derive_inter_partitions<R: RefPicProvider>(
                 mvd_l1: (0, 0),
                 is_skip: false,
                 precomputed_mv: None,
-            }])
+            });
         }
         PL0L016x8 => {
             let p = pred.ok_or_else(|| {
@@ -7589,7 +7593,7 @@ fn derive_inter_partitions<R: RefPicProvider>(
             let r1 = *p.ref_idx_l0.get(1).unwrap_or(&0) as i8;
             let mvd0 = p.mvd_l0.first().copied().unwrap_or([0, 0]);
             let mvd1 = p.mvd_l0.get(1).copied().unwrap_or([0, 0]);
-            Ok(vec![
+            parts.extend([
                 InterPartition {
                     x: 0,
                     y: 0,
@@ -7618,7 +7622,7 @@ fn derive_inter_partitions<R: RefPicProvider>(
                     is_skip: false,
                     precomputed_mv: None,
                 },
-            ])
+            ]);
         }
         PL0L08x16 => {
             let p = pred.ok_or_else(|| {
@@ -7628,7 +7632,7 @@ fn derive_inter_partitions<R: RefPicProvider>(
             let r1 = *p.ref_idx_l0.get(1).unwrap_or(&0) as i8;
             let mvd0 = p.mvd_l0.first().copied().unwrap_or([0, 0]);
             let mvd1 = p.mvd_l0.get(1).copied().unwrap_or([0, 0]);
-            Ok(vec![
+            parts.extend([
                 InterPartition {
                     x: 0,
                     y: 0,
@@ -7657,14 +7661,13 @@ fn derive_inter_partitions<R: RefPicProvider>(
                     is_skip: false,
                     precomputed_mv: None,
                 },
-            ])
+            ]);
         }
         P8x8 | P8x8Ref0 => {
             let sm = mb.sub_mb_pred.as_ref().ok_or_else(|| {
                 ReconstructError::UnsupportedInterMbType("P_8x8 without sub_mb_pred".into())
             })?;
             let force_ref0 = matches!(mb.mb_type, P8x8Ref0);
-            let mut parts = Vec::new();
             for mb_part in 0..4usize {
                 let (part_x, part_y) = match mb_part {
                     0 => (0u8, 0u8),
@@ -7701,7 +7704,6 @@ fn derive_inter_partitions<R: RefPicProvider>(
                     });
                 }
             }
-            Ok(parts)
         }
 
         // --- B slices -------------------------------------------------
@@ -7711,11 +7713,11 @@ fn derive_inter_partitions<R: RefPicProvider>(
             // §8.4.1.2.2 (spatial).
             let is_skip = matches!(mb.mb_type, BSkip);
             if !slice_header.direct_spatial_mv_pred_flag {
-                Ok(build_temporal_direct_partitions(
-                    sps, ref_pics, pic, grid, mb_addr, is_skip,
-                ))
+                build_temporal_direct_partitions(
+                    sps, ref_pics, pic, grid, mb_addr, is_skip, parts,
+                );
             } else {
-                Ok(build_spatial_direct_partitions(
+                build_spatial_direct_partitions(
                     sps,
                     ref_pics,
                     pic,
@@ -7726,7 +7728,8 @@ fn derive_inter_partitions<R: RefPicProvider>(
                     0,
                     16,
                     is_skip,
-                ))
+                    parts,
+                );
             }
         }
         BL016x16 | BL116x16 | BBi16x16 => {
@@ -7736,7 +7739,7 @@ fn derive_inter_partitions<R: RefPicProvider>(
             let (mode, r0, r1) = b_dir_refs_16x16(&mb.mb_type, p);
             let mvd0 = p.mvd_l0.first().copied().unwrap_or([0, 0]);
             let mvd1 = p.mvd_l1.first().copied().unwrap_or([0, 0]);
-            Ok(vec![InterPartition {
+            parts.push(InterPartition {
                 x: 0,
                 y: 0,
                 w: 16,
@@ -7749,7 +7752,7 @@ fn derive_inter_partitions<R: RefPicProvider>(
                 mvd_l1: (mvd1[0], mvd1[1]),
                 is_skip: false,
                 precomputed_mv: None,
-            }])
+            });
         }
         // B 16x8 / 8x16 variants — all combinations of L0/L1/Bi per half.
         BL0L016x8 | BL1L116x8 | BL0L116x8 | BL1L016x8 | BL0Bi16x8 | BL1Bi16x8 | BBiL016x8
@@ -7764,7 +7767,7 @@ fn derive_inter_partitions<R: RefPicProvider>(
             let mvd_l1_top = p.mvd_l1.first().copied().unwrap_or([0, 0]);
             let mvd_l0_bot = p.mvd_l0.get(1).copied().unwrap_or([0, 0]);
             let mvd_l1_bot = p.mvd_l1.get(1).copied().unwrap_or([0, 0]);
-            Ok(vec![
+            parts.extend([
                 InterPartition {
                     x: 0,
                     y: 0,
@@ -7793,7 +7796,7 @@ fn derive_inter_partitions<R: RefPicProvider>(
                     is_skip: false,
                     precomputed_mv: None,
                 },
-            ])
+            ]);
         }
         BL0L08x16 | BL1L18x16 | BL0L18x16 | BL1L08x16 | BL0Bi8x16 | BL1Bi8x16 | BBiL08x16
         | BBiL18x16 | BBiBi8x16 => {
@@ -7807,7 +7810,7 @@ fn derive_inter_partitions<R: RefPicProvider>(
             let mvd_l1_l = p.mvd_l1.first().copied().unwrap_or([0, 0]);
             let mvd_l0_r = p.mvd_l0.get(1).copied().unwrap_or([0, 0]);
             let mvd_l1_r = p.mvd_l1.get(1).copied().unwrap_or([0, 0]);
-            Ok(vec![
+            parts.extend([
                 InterPartition {
                     x: 0,
                     y: 0,
@@ -7836,13 +7839,12 @@ fn derive_inter_partitions<R: RefPicProvider>(
                     is_skip: false,
                     precomputed_mv: None,
                 },
-            ])
+            ]);
         }
         B8x8 => {
             let sm = mb.sub_mb_pred.as_ref().ok_or_else(|| {
                 ReconstructError::UnsupportedInterMbType("B_8x8 without sub_mb_pred".into())
             })?;
-            let mut parts = Vec::new();
             for mb_part in 0..4usize {
                 let (part_x, part_y) = match mb_part {
                     0 => (0u8, 0u8),
@@ -7861,11 +7863,11 @@ fn derive_inter_partitions<R: RefPicProvider>(
                 // colZeroFlag (§8.4.1.2.2).
                 if matches!(sub_type, SubMbType::BDirect8x8) {
                     if !slice_header.direct_spatial_mv_pred_flag {
-                        parts.extend(build_temporal_direct_sub_partitions(
-                            sps, ref_pics, pic, grid, mb_addr, part_x, part_y,
-                        ));
+                        build_temporal_direct_sub_partitions(
+                            sps, ref_pics, pic, grid, mb_addr, part_x, part_y, parts,
+                        );
                     } else {
-                        parts.extend(build_spatial_direct_partitions(
+                        build_spatial_direct_partitions(
                             sps,
                             ref_pics,
                             pic,
@@ -7876,7 +7878,8 @@ fn derive_inter_partitions<R: RefPicProvider>(
                             part_y,
                             8,
                             false,
-                        ));
+                            parts,
+                        );
                     }
                     continue;
                 }
@@ -7906,28 +7909,24 @@ fn derive_inter_partitions<R: RefPicProvider>(
                     });
                 }
             }
-            Ok(parts)
         }
 
         // Should not arrive here — caller routes intra via the intra path.
-        other => Err(ReconstructError::UnsupportedInterMbType(format!(
-            "{:?}",
-            other
-        ))),
+        other => return Err(ReconstructError::UnsupportedInterMbType(format!("{other:?}"))),
     }
+    Ok(())
 }
 
 /// Table 7-18 — sub-partition layout (relative x, y, w, h) per sub_mb_type.
-fn sub_mb_partitions(t: SubMbType) -> Vec<(u8, u8, u8, u8)> {
+fn sub_mb_partitions(t: SubMbType) -> &'static [(u8, u8, u8, u8)] {
     use SubMbType::*;
     match t {
-        PL08x8 | BDirect8x8 | BL08x8 | BL18x8 | BBi8x8 => vec![(0, 0, 8, 8)],
-        PL08x4 | BL08x4 | BL18x4 | BBi8x4 => vec![(0, 0, 8, 4), (0, 4, 8, 4)],
-        PL04x8 | BL04x8 | BL14x8 | BBi4x8 => vec![(0, 0, 4, 8), (4, 0, 4, 8)],
+        PL08x8 | BDirect8x8 | BL08x8 | BL18x8 | BBi8x8 | Reserved(_) => &[(0, 0, 8, 8)],
+        PL08x4 | BL08x4 | BL18x4 | BBi8x4 => &[(0, 0, 8, 4), (0, 4, 8, 4)],
+        PL04x8 | BL04x8 | BL14x8 | BBi4x8 => &[(0, 0, 4, 8), (4, 0, 4, 8)],
         PL04x4 | BL04x4 | BL14x4 | BBi4x4 => {
-            vec![(0, 0, 4, 4), (4, 0, 4, 4), (0, 4, 4, 4), (4, 4, 4, 4)]
+            &[(0, 0, 4, 4), (4, 0, 4, 4), (0, 4, 4, 4), (4, 4, 4, 4)]
         }
-        Reserved(_) => vec![(0, 0, 8, 8)],
     }
 }
 
@@ -8402,13 +8401,14 @@ fn build_temporal_direct_partitions<R: RefPicProvider>(
     grid: &MbGrid,
     mb_addr: u32,
     is_skip: bool,
-) -> Vec<InterPartition> {
+    partitions: &mut Vec<InterPartition>,
+) {
     let use_8x8 = sps.direct_8x8_inference_flag;
     let block_size: u8 = if use_8x8 { 8 } else { 4 };
     let step = block_size as usize;
     let n_per_row = 16usize / step;
 
-    let mut partitions = Vec::with_capacity(n_per_row * n_per_row);
+    partitions.reserve(n_per_row * n_per_row);
     for by in 0..n_per_row {
         for bx in 0..n_per_row {
             let x = (bx * step) as u8;
@@ -8453,7 +8453,6 @@ fn build_temporal_direct_partitions<R: RefPicProvider>(
         }
     }
 
-    partitions
 }
 
 /// §8.4.1.2.3 — derive temporal-direct partitions for one B_Direct_8x8
@@ -8473,7 +8472,8 @@ fn build_temporal_direct_sub_partitions<R: RefPicProvider>(
     mb_addr: u32,
     part_x: u8,
     part_y: u8,
-) -> Vec<InterPartition> {
+    partitions: &mut Vec<InterPartition>,
+) {
     let use_8x8 = sps.direct_8x8_inference_flag;
     let block_size: u8 = if use_8x8 { 8 } else { 4 };
     let step = block_size as usize;
@@ -8483,7 +8483,7 @@ fn build_temporal_direct_sub_partitions<R: RefPicProvider>(
     // sub-macroblock position: 2*(part_y/8) + (part_x/8).
     let mb_part_idx = 2 * ((part_y / 8) as usize) + ((part_x / 8) as usize);
 
-    let mut partitions = Vec::with_capacity(n_per_row * n_per_row);
+    partitions.reserve(n_per_row * n_per_row);
     for sy in 0..n_per_row {
         for sx in 0..n_per_row {
             let x = part_x + (sx * step) as u8;
@@ -8518,7 +8518,6 @@ fn build_temporal_direct_sub_partitions<R: RefPicProvider>(
             });
         }
     }
-    partitions
 }
 
 /// §8.4.1.2.2 — B-slice spatial direct mode partition builder.
@@ -8556,7 +8555,8 @@ fn build_spatial_direct_partitions<R: RefPicProvider>(
     region_y: u8,
     region_size: u8,
     is_skip: bool,
-) -> Vec<InterPartition> {
+    partitions: &mut Vec<InterPartition>,
+) {
     // §8.4.1.2.2 step 2-3 — derive refIdxLXN, mvLXN from §8.4.1.3.2
     // invoked with **mbPartIdx = 0, subMbPartIdx = 0** — i.e. the
     // neighbours of the macroblock's top-left 16x16 partition. This
@@ -8610,7 +8610,7 @@ fn build_spatial_direct_partitions<R: RefPicProvider>(
     // sub-partition: derived once.
     let mut median_l0: Option<Mv> = None;
     let mut median_l1: Option<Mv> = None;
-    let mut partitions = Vec::with_capacity(n_per_row * n_per_row);
+    partitions.reserve(n_per_row * n_per_row);
     for by in 0..n_per_row {
         for bx in 0..n_per_row {
             let x = region_x + (bx * step) as u8;
@@ -8700,7 +8700,6 @@ fn build_spatial_direct_partitions<R: RefPicProvider>(
             });
         }
     }
-    partitions
 }
 
 /// §8.4.1.3.2 eqs. 8-214..8-216 — C replaced by D when partition C
@@ -13521,6 +13520,7 @@ fn filter_chroma_horizontal_cols(
 #[derive(Default)]
 pub(crate) struct FtSlicePlan {
     pub(crate) inter: Vec<InterMbJob>,
+    motion: Vec<Motion>,
     /// `(index into the slice's macroblocks, mbAddr, QP_Y)`.
     pub(crate) intra: Vec<(usize, u32, i32)>,
     /// Inter macroblocks whose §8.4.1 motion is still to be derived
@@ -13545,6 +13545,7 @@ impl InterMbJob {
     /// picture.
     pub(crate) fn ref_bands(
         &self,
+        plan: &FtSlicePlan,
         chroma_array_type: u32,
         height: u32,
         chroma_band_rows: u32,
@@ -13553,7 +13554,7 @@ impl InterMbJob {
         let h = height as i32;
         let ch = if chroma_array_type == 2 { h } else { h / 2 };
         let mb_py = self.mb_y as i32 * 16;
-        for (part, mv0, mv1) in &self.parts {
+        for (part, mv0, mv1) in &plan.motion[self.parts.clone()] {
             let uses = [
                 (
                     0u8,
@@ -13712,6 +13713,7 @@ pub(crate) fn ft_motion_pass<R: RefPicProvider>(
     let mut prev_qp_y = slice_qp_y;
     let current_slice_id = slice_header.first_mb_in_slice as i32;
     let mut plan = FtSlicePlan::default();
+    let mut partitions = Vec::new();
     let addrs = slice_header.first_mb_in_slice..;
     for (curr_addr, (idx, mb)) in addrs.zip(slice_data.macroblocks.iter().enumerate()) {
         if curr_addr as usize >= grid.info.len() {
@@ -13759,6 +13761,7 @@ pub(crate) fn ft_motion_pass<R: RefPicProvider>(
                 pic,
                 grid,
                 current_slice_id,
+                &mut partitions,
                 d.refs,
                 &mut |list, ref_idx| (d.check_ref)(list, ref_idx, idx),
             ) {
@@ -13775,11 +13778,13 @@ pub(crate) fn ft_motion_pass<R: RefPicProvider>(
                 pic,
                 grid,
                 current_slice_id,
+                &mut partitions,
+                &mut plan.motion,
             ) {
                 Ok(parts) => parts,
                 Err(e) => return (plan, Err(e)),
             };
-            if let Err(e) = ft_validate_inter_refs(&parts, ref_pics, chroma_array_type) {
+            if let Err(e) = ft_validate_inter_refs(&plan.motion[parts.clone()], ref_pics, chroma_array_type) {
                 return (plan, Err(e));
             }
             let (mb_x, mb_y) = grid.mb_xy(curr_addr);
@@ -13978,6 +13983,7 @@ fn ft_check_inter_mb<R: RefPicProvider>(
     pic: &Picture,
     grid: &MbGrid,
     current_slice_id: i32,
+    parts: &mut Vec<InterPartition>,
     refs: &mut [[[i8; 4]; 2]],
     check_ref: &mut dyn FnMut(u8, u32) -> Result<(), ReconstructError>,
 ) -> Result<(), ReconstructError> {
@@ -14002,12 +14008,13 @@ fn ft_check_inter_mb<R: RefPicProvider>(
             precomputed_mv: None,
         }
     };
-    let parts: Vec<InterPartition> = match &mb.mb_type {
+    match &mb.mb_type {
         MbType::BSkip | MbType::BDirect16x16 => {
-            vec![direct(
+            parts.clear();
+            parts.push(direct(
                 (0, 0, 16),
                 light_spatial_direct_refs(grid, refs, mb_addr, current_slice_id),
-            )]
+            ));
         }
         MbType::B8x8
             if mb
@@ -14017,7 +14024,7 @@ fn ft_check_inter_mb<R: RefPicProvider>(
         {
             let sm = mb.sub_mb_pred.as_ref().expect("checked above");
             let mut direct_refs = None;
-            let mut parts = Vec::with_capacity(4);
+            parts.clear();
             for (q, &sub_type) in sm.sub_mb_type.iter().enumerate() {
                 let (x, y) = ((q as u8 % 2) * 8, (q as u8 / 2) * 8);
                 if sub_type == SubMbType::BDirect8x8 {
@@ -14033,7 +14040,6 @@ fn ft_check_inter_mb<R: RefPicProvider>(
                     parts.push(p);
                 }
             }
-            parts
         }
         _ => derive_inter_partitions(
             mb,
@@ -14044,12 +14050,13 @@ fn ft_check_inter_mb<R: RefPicProvider>(
             mb_addr,
             grid,
             current_slice_id,
+            parts,
         )?,
-    };
+    }
     for_each_ref_use(parts.iter(), check_ref)?;
     // The per-8x8 reference indices §8.4.1 stores for the macroblock.
     let mut r = [[-1i8; 4]; 2];
-    for p in &parts {
+    for p in parts.iter() {
         let (qx0, qy0) = (p.x as usize / 8, p.y as usize / 8);
         let (qnx, qny) = ((p.w as usize).max(8) / 8, (p.h as usize).max(8) / 8);
         for qy in qy0..(qy0 + qny).min(2) {
@@ -14139,10 +14146,13 @@ pub(crate) fn ft_motion_stage(
     for info in grid.info.iter_mut() {
         info.available = false;
     }
+    let mut partitions = Vec::new();
     for w in works.iter_mut() {
         let first = w.header.first_mb_in_slice;
         let current_slice_id = first as i32;
         let pending = std::mem::take(&mut w.plan.pending);
+        w.plan.inter.reserve(pending.len());
+        w.plan.motion.reserve(pending.len());
         let mut next = pending.iter().peekable();
         for idx in 0..w.plan.accepted {
             let addr = first + idx as u32;
@@ -14159,6 +14169,8 @@ pub(crate) fn ft_motion_stage(
                     pic,
                     grid,
                     current_slice_id,
+                    &mut partitions,
+                    &mut w.plan.motion,
                 ) {
                     Ok(parts) => {
                         let (mb_x, mb_y) = grid.mb_xy(paddr);
@@ -14192,6 +14204,7 @@ pub(crate) fn ft_motion_stage(
 pub(crate) fn ft_inter_mb<R: RefPicProvider>(
     slice_data: &SliceData,
     job: &InterMbJob,
+    plan: &FtSlicePlan,
     slice_header: &SliceHeader,
     sps: &Sps,
     pps: &Pps,
@@ -14202,6 +14215,7 @@ pub(crate) fn ft_inter_mb<R: RefPicProvider>(
     synth_mb_inter(
         &slice_data.macroblocks[job.idx],
         job,
+        &plan.motion,
         sps.chroma_array_type(),
         8 + sps.bit_depth_luma_minus8,
         8 + sps.bit_depth_chroma_minus8,
