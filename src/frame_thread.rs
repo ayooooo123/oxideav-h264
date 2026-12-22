@@ -25,7 +25,7 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use oxideav_core::VideoFrame;
+use crate::h264_decoder::DisplayFrame;
 
 use crate::mc::PlaneSrc;
 use crate::picture::MotionGrids;
@@ -49,7 +49,7 @@ pub struct SharedPlanes {
     progress: Mutex<usize>,
     cond: Condvar,
     /// The §C.4 output frame, set when the whole picture is done.
-    output: Mutex<Option<VideoFrame>>,
+    output: Mutex<Option<DisplayFrame>>,
     done: OnceLock<bool>,
     /// The picture's §8.4.1 motion, set once the job derived it (the
     /// co-located motion of later B slices).
@@ -177,8 +177,8 @@ impl SharedPlanes {
     }
 
     /// Store the finished output frame and mark the picture done.
-    pub(crate) fn finish(&self, frame: Option<VideoFrame>) {
-        *self.output.lock().unwrap_or_else(|e| e.into_inner()) = frame;
+    pub(crate) fn finish(&self, frame: DisplayFrame) {
+        *self.output.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
         let _ = self.done.set(true);
         let _g = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         self.cond.notify_all();
@@ -201,7 +201,7 @@ impl SharedPlanes {
     }
 
     /// Take the output frame (after [`Self::wait_done`]).
-    pub(crate) fn take_output(&self) -> Option<VideoFrame> {
+    pub(crate) fn take_output(&self) -> Option<DisplayFrame> {
         self.output.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
@@ -466,7 +466,7 @@ use crate::picture::Picture;
 use crate::pps::Pps;
 use crate::reconstruct::{self, FtSlicePlan};
 use crate::ref_store::RefPicProvider;
-use crate::slice_data::SliceData;
+use crate::slice_data::WorkSlice;
 use crate::slice_header::SliceHeader;
 use crate::sps::Sps;
 
@@ -593,7 +593,7 @@ impl RefPicProvider for FtProvider {
 /// parameter sets and reference lists it decodes with, and the plan
 /// [`reconstruct::ft_motion_pass`] made.
 pub(crate) struct FtSliceWork {
-    pub(crate) sd: SliceData,
+    pub(crate) sd: WorkSlice,
     pub(crate) header: SliceHeader,
     pub(crate) sps: Sps,
     pub(crate) pps: Pps,
@@ -662,15 +662,21 @@ pub(crate) fn run_pixels(
         needs.clear();
         for &(si, ji) in &rows_inter[y] {
             let w = &works[si];
-            w.plan.inter[ji].ref_bands(&w.plan, cat, height, chroma_band_rows, |list, ref_idx, band| {
-                if let Some(p) = w.refs.ref_planes(list, ref_idx as u32) {
-                    let key = p as *const SharedPlanes;
-                    match needs.iter_mut().find(|n| n.0 == key) {
-                        Some(n) => n.1 = n.1.max(band),
-                        None => needs.push((key, band, p)),
+            w.plan.inter[ji].ref_bands(
+                &w.plan,
+                cat,
+                height,
+                chroma_band_rows,
+                |list, ref_idx, band| {
+                    if let Some(p) = w.refs.ref_planes(list, ref_idx as u32) {
+                        let key = p as *const SharedPlanes;
+                        match needs.iter_mut().find(|n| n.0 == key) {
+                            Some(n) => n.1 = n.1.max(band),
+                            None => needs.push((key, band, p)),
+                        }
                     }
-                }
-            });
+                },
+            );
         }
         for &(_, band, p) in &needs {
             if !p.wait_band(band) {

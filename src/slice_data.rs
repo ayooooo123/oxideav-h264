@@ -123,6 +123,77 @@ pub struct SliceData {
     pub last_mb_addr: u32,
 }
 
+/// The worker needs immutable syntax, not a separate copy of the same
+/// P_Skip or B_Skip for every address. In indexed slices record zero is
+/// the shared skip; coded records follow in decoding order. The field
+/// flags, motion and QP are still per address.
+pub(crate) struct WorkSlice {
+    records: Vec<Macroblock>,
+    index: Option<Vec<usize>>,
+    pub(crate) mb_field_decoding_flags: Vec<bool>,
+    last_mb_addr: u32,
+}
+
+impl WorkSlice {
+    pub(crate) fn block(&self, i: usize) -> &Macroblock {
+        &self.records[self.index.as_ref().map_or(i, |map| map[i])]
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.index.as_ref().map_or(self.records.len(), Vec::len)
+    }
+
+    /// A later slice can force serial reconstruction of the picture.
+    pub(crate) fn into_dense(self) -> SliceData {
+        let macroblocks = if let Some(index) = self.index {
+            let mut coded = self.records.into_iter();
+            let skip = coded.next().expect("indexed slice has a skip record");
+            index
+                .into_iter()
+                .map(|i| {
+                    if i == 0 {
+                        skip.clone()
+                    } else {
+                        coded.next().expect("one record per coded MB")
+                    }
+                })
+                .collect()
+        } else {
+            self.records
+        };
+        SliceData {
+            macroblocks,
+            mb_field_decoding_flags: self.mb_field_decoding_flags,
+            last_mb_addr: self.last_mb_addr,
+        }
+    }
+}
+
+impl From<SliceData> for WorkSlice {
+    fn from(sd: SliceData) -> Self {
+        Self {
+            records: sd.macroblocks,
+            index: None,
+            mb_field_decoding_flags: sd.mb_field_decoding_flags,
+            last_mb_addr: sd.last_mb_addr,
+        }
+    }
+}
+
+pub(crate) fn parse_worker_slice(
+    rbsp: &[u8],
+    cursor: (usize, u8),
+    header: &SliceHeader,
+    sps: &Sps,
+    pps: &Pps,
+) -> SliceDataResult<WorkSlice> {
+    let compact = matches!(header.slice_type, SliceType::P | SliceType::B)
+        && crate::reconstruct::ft_eligible_slice(header, sps, pps);
+    parse_slice_data_impl(
+        rbsp, cursor.0, cursor.1, None, None, header, sps, pps, compact,
+    )
+}
+
 /// Map [`SliceType`] to the CABAC [`SliceKind`].
 fn slice_kind(slice_type: SliceType) -> SliceKind {
     match slice_type {
@@ -159,7 +230,9 @@ pub fn parse_slice_data(
         slice_header,
         sps,
         pps,
+        false,
     )
+    .map(WorkSlice::into_dense)
 }
 
 /// §7.3.2.9 — parse the slice data of a DATA-PARTITIONED slice: the
@@ -196,7 +269,9 @@ pub fn parse_slice_data_partitioned(
         slice_header,
         sps,
         pps,
+        false,
     )
+    .map(WorkSlice::into_dense)
 }
 
 // The trace switches are read once and cached: these checks run per
@@ -247,7 +322,8 @@ fn parse_slice_data_impl(
     slice_header: &SliceHeader,
     sps: &Sps,
     pps: &Pps,
-) -> SliceDataResult<SliceData> {
+    compact: bool,
+) -> SliceDataResult<WorkSlice> {
     // §7.3.4 — MbaffFrameFlag = mb_adaptive_frame_field_flag &&
     // !field_pic_flag. Phase 1: the walker steps in MB pairs and
     // reads mb_field_decoding_flag per pair, but downstream
@@ -299,9 +375,23 @@ fn parse_slice_data_impl(
     // Room for the rest of the picture's macroblocks (bounded: a
     // malformed header must not reserve unbounded memory), so the walk
     // does not re-allocate and move the macroblocks it collected.
-    macroblocks.reserve(
-        (pic_size_in_mbs.saturating_sub(slice_header.first_mb_in_slice) as usize).min(1 << 14),
-    );
+    let capacity =
+        (pic_size_in_mbs.saturating_sub(slice_header.first_mb_in_slice) as usize).min(1 << 14);
+    macroblocks.reserve(capacity + usize::from(compact));
+    let mut index = compact.then(|| {
+        macroblocks.push(Macroblock::new_skip(slice_header.slice_type));
+        Vec::with_capacity(capacity)
+    });
+    let mut push = |mb: Option<Macroblock>| {
+        if let Some(map) = &mut index {
+            map.push(if mb.is_some() { macroblocks.len() } else { 0 });
+            if let Some(mb) = mb {
+                macroblocks.push(mb);
+            }
+        } else {
+            macroblocks.push(mb.unwrap_or_else(|| Macroblock::new_skip(slice_header.slice_type)));
+        }
+    };
 
     if pps.entropy_coding_mode_flag {
         // ---------------------------------------------------------
@@ -450,7 +540,7 @@ fn parse_slice_data_impl(
                             false
                         }
                     });
-                    macroblocks.push(Macroblock::new_skip(slice_header.slice_type));
+                    push(None);
                     mb_field_decoding_flags.push(flag);
                     // §9.2.1.1 step 6 — a P_Skip / B_Skip neighbour
                     // contributes nN = 0. Mark available + is_skip.
@@ -820,7 +910,7 @@ fn parse_slice_data_impl(
                     }
                 };
                 prev_mb_qp_delta_nonzero_slice = next_qp_delta_flag;
-                macroblocks.push(mb);
+                push(Some(mb));
                 mb_field_decoding_flags.push(flag);
                 // §9.3.3.1.1.2 — record mb_field_decoding_flag in the
                 // CABAC neighbour grid so the next pair's ctxIdxInc
@@ -928,7 +1018,7 @@ fn parse_slice_data_impl(
                             false
                         }
                     });
-                    macroblocks.push(Macroblock::new_skip(slice_header.slice_type));
+                    push(None);
                     mb_field_decoding_flags.push(flag);
                     // §9.2.1.1 step 6 — skipped MB contributes nN = 0.
                     if let Some(slot) = cavlc_nc.mbs.get_mut(curr_mb_addr as usize) {
@@ -1025,7 +1115,7 @@ fn parse_slice_data_impl(
                 bit,
                 source,
             })?;
-            macroblocks.push(mb);
+            push(Some(mb));
             mb_field_decoding_flags.push(flag);
             // CAVLC: the per-iteration mb_skip_run update is what
             // drives prev_mb_skipped; a coded-MB iteration does not
@@ -1061,16 +1151,14 @@ fn parse_slice_data_impl(
         }
     }
 
-    debug_assert_eq!(
-        macroblocks.len(),
-        mb_field_decoding_flags.len(),
-        "mb_field_decoding_flags must be parallel to macroblocks"
-    );
-    Ok(SliceData {
-        macroblocks,
+    let parsed = WorkSlice {
+        records: macroblocks,
+        index,
         mb_field_decoding_flags,
         last_mb_addr: curr_mb_addr,
-    })
+    };
+    debug_assert_eq!(parsed.len(), parsed.mb_field_decoding_flags.len());
+    Ok(parsed)
 }
 
 /// §7.3.4 + §9.3.3.1.1.2 — decode `mb_field_decoding_flag` as ae(v) in
@@ -1410,6 +1498,81 @@ mod tests {
         assert!(sd.macroblocks[2].is_skip);
         assert!(!sd.macroblocks[3].is_skip);
         assert_eq!(sd.macroblocks[3].mb_type, MbType::INxN);
+    }
+
+    #[test]
+    fn threaded_slice_keeps_skip_addresses_and_expands_for_serial_fallback() {
+        let sps = dummy_sps();
+        let pps = dummy_pps();
+        for ty in [SliceType::P, SliceType::B] {
+            let hdr = dummy_slice_header(ty);
+            let mut w = BitWriter::new();
+            w.ue(2);
+            w.ue(if ty == SliceType::P { 5 } else { 23 }); // I_NxN
+            for _ in 0..16 {
+                w.u(1, 1);
+            }
+            w.ue(0);
+            w.ue(3);
+            w.ue(1);
+            w.trailing();
+            let bytes = w.into_bytes();
+            let dense = parse_slice_data(&bytes, 0, 0, &hdr, &sps, &pps).unwrap();
+            let work = parse_worker_slice(&bytes, (0, 0), &hdr, &sps, &pps).unwrap();
+            assert_eq!(work.len(), 4);
+            assert!(std::ptr::eq(work.block(0), work.block(3)));
+            for (i, mb) in dense.macroblocks.iter().enumerate() {
+                assert_eq!(work.block(i), mb);
+            }
+            assert_eq!(work.block(2).mb_type, MbType::INxN);
+            let expanded = work.into_dense();
+            assert_eq!(expanded.macroblocks, dense.macroblocks);
+            assert_eq!(
+                expanded.mb_field_decoding_flags,
+                dense.mb_field_decoding_flags
+            );
+            assert_eq!(expanded.last_mb_addr, dense.last_mb_addr);
+        }
+    }
+
+    #[test]
+    fn threaded_slice_keeps_distinct_coded_blocks_and_rejects_oversize_runs() {
+        let sps = dummy_sps();
+        let pps = dummy_pps();
+        for ty in [SliceType::P, SliceType::B] {
+            let hdr = dummy_slice_header(ty);
+            for tail in [2, (1 << 18) + 1] {
+                let mut w = BitWriter::new();
+                for chroma_mode in [0, 1] {
+                    w.ue(1);
+                    w.ue(if ty == SliceType::P { 5 } else { 23 });
+                    for _ in 0..16 {
+                        w.u(1, 1);
+                    }
+                    w.ue(chroma_mode);
+                    w.ue(3);
+                }
+                w.ue(tail);
+                w.trailing();
+                let bytes = w.into_bytes();
+                let dense = parse_slice_data(&bytes, 0, 0, &hdr, &sps, &pps);
+                let work = parse_worker_slice(&bytes, (0, 0), &hdr, &sps, &pps);
+                if tail > 2 {
+                    let error = dense.err().expect("oversize run");
+                    assert!(matches!(error, SliceDataError::MbSkipRunOverflow(..)));
+                    assert_eq!(work.err(), Some(error));
+                } else {
+                    let dense = dense.unwrap();
+                    let work = work.unwrap();
+                    assert_ne!(dense.macroblocks[1], dense.macroblocks[3]);
+                    assert_eq!(work.len(), 6);
+                    for (i, mb) in dense.macroblocks.iter().enumerate() {
+                        assert_eq!(work.block(i), mb);
+                    }
+                    assert_eq!(work.into_dense().macroblocks, dense.macroblocks);
+                }
+            }
+        }
     }
 
     #[test]

@@ -55,7 +55,7 @@ use crate::picture::Picture;
 use crate::pps::Pps;
 use crate::ref_store::RefPicProvider;
 use crate::sample_plane::{Sample, Samples, SamplesMut, SamplesRef};
-use crate::slice_data::SliceData;
+use crate::slice_data::{SliceData, WorkSlice};
 use crate::slice_header::{PredWeightTable, SliceHeader, SliceType};
 use crate::sp_transform::{
     sp_chroma_non_switching, sp_chroma_switching, sp_luma_non_switching, sp_luma_switching,
@@ -478,6 +478,37 @@ struct MbWriter {
     chroma_array_type: u32,
 }
 
+/// Clip1 and store together. Rows are 16 samples for Y, 8 for 4:2:0
+/// and 4:2:2 chroma. The stride includes any skipped field rows.
+fn store_inter_rows<const W: usize>(
+    plane: &mut Samples,
+    start: usize,
+    stride: usize,
+    samples: &[i32],
+    max: i32,
+) {
+    let (rows, tail) = samples.as_chunks::<W>();
+    debug_assert!(tail.is_empty());
+    match plane {
+        Samples::U8(dst) => {
+            for (y, row) in rows.iter().enumerate() {
+                let out = &mut dst[start + y * stride..][..W];
+                for i in 0..W {
+                    out[i] = u8::put(row[i]);
+                }
+            }
+        }
+        Samples::U16(dst) => {
+            for (y, row) in rows.iter().enumerate() {
+                let out = &mut dst[start + y * stride..][..W];
+                for i in 0..W {
+                    out[i] = row[i].clamp(0, max) as u16;
+                }
+            }
+        }
+    }
+}
+
 impl MbWriter {
     /// Build an `MbWriter` for a macroblock given its address and
     /// picture-level MBAFF state.
@@ -584,20 +615,17 @@ impl MbWriter {
 
     /// Write the macroblock's 16x16 luma samples (`samples[y * 16 + x]`)
     /// — [`Self::set_luma`] for each sample, by row.
-    fn write_luma_mb(&self, pic: &mut Picture, samples: &[i32; 256]) {
+    fn write_luma_mb(&self, pic: &mut Picture, samples: &[i32; 256], max: i32) {
         let w = pic.width_in_samples as i32;
         let h = pic.height_in_samples as i32;
         let ys = self.luma_y_stride();
         if self.mb_px >= 0 && self.mb_py >= 0 && self.mb_px + 16 <= w && self.mb_py + 15 * ys < h {
-            let wu = w as usize;
-            for y in 0..16usize {
-                let o = (self.mb_py as usize + y * ys as usize) * wu + self.mb_px as usize;
-                pic.luma.write_i32(o, &samples[y * 16..y * 16 + 16]);
-            }
+            let start = self.mb_py as usize * w as usize + self.mb_px as usize;
+            store_inter_rows::<16>(&mut pic.luma, start, ys as usize * w as usize, samples, max);
         } else {
             for y in 0..16 {
                 for x in 0..16 {
-                    self.set_luma(pic, x, y, samples[(y * 16 + x) as usize]);
+                    self.set_luma(pic, x, y, samples[(y * 16 + x) as usize].clamp(0, max));
                 }
             }
         }
@@ -620,10 +648,10 @@ impl MbWriter {
         pic.set_cr(ax, ay, v);
     }
 
-    /// Write the macroblock's `w`x`h` chroma samples of plane `plane`
-    /// (0 = Cb, 1 = Cr; `samples[y * w + x]`) — [`Self::set_cb`] /
-    /// [`Self::set_cr`] for each sample, by row.
-    fn write_chroma_mb(&self, pic: &mut Picture, plane: u8, samples: &[i32], w: usize, h: usize) {
+    /// Inter 4:2:0 and 4:2:2 chroma blocks are both eight samples wide.
+    fn write_chroma_mb(&self, pic: &mut Picture, plane: u8, samples: &[i32], max: i32) {
+        let w = 8usize;
+        let h = samples.len() / w;
         let cw = pic.chroma_width() as i32;
         let ch = pic.chroma_height() as i32;
         let (x0, y0, ys) = (
@@ -633,14 +661,12 @@ impl MbWriter {
         );
         if x0 >= 0 && y0 >= 0 && x0 + w as i32 <= cw && y0 + (h as i32 - 1) * ys < ch {
             let dst = if plane == 0 { &mut pic.cb } else { &mut pic.cr };
-            for y in 0..h {
-                let o = (y0 as usize + y * ys as usize) * cw as usize + x0 as usize;
-                dst.write_i32(o, &samples[y * w..y * w + w]);
-            }
+            let start = y0 as usize * cw as usize + x0 as usize;
+            store_inter_rows::<8>(dst, start, ys as usize * cw as usize, samples, max);
         } else {
             for y in 0..h {
                 for x in 0..w {
-                    let v = samples[y * w + x];
+                    let v = samples[y * w + x].clamp(0, max);
                     if plane == 0 {
                         self.set_cb(pic, x as i32, y as i32, v);
                     } else {
@@ -1377,7 +1403,8 @@ fn deblock_no_op_cached() -> bool {
     #[cfg(debug_assertions)]
     {
         use std::sync::LazyLock;
-        static CACHED: LazyLock<bool> = LazyLock::new(|| std::env::var("OXIDEAV_H264_NO_DEBLOCK").is_ok());
+        static CACHED: LazyLock<bool> =
+            LazyLock::new(|| std::env::var("OXIDEAV_H264_NO_DEBLOCK").is_ok());
         return *CACHED;
     }
     #[cfg(not(debug_assertions))]
@@ -1389,7 +1416,8 @@ fn recon_debug_enabled() -> bool {
     #[cfg(debug_assertions)]
     {
         use std::sync::LazyLock;
-        static CACHED: LazyLock<bool> = LazyLock::new(|| std::env::var("OXIDEAV_H264_RECON_DEBUG").is_ok());
+        static CACHED: LazyLock<bool> =
+            LazyLock::new(|| std::env::var("OXIDEAV_H264_RECON_DEBUG").is_ok());
         return *CACHED;
     }
     #[cfg(not(debug_assertions))]
@@ -1417,7 +1445,8 @@ fn deblock_trace_enabled() -> bool {
     #[cfg(debug_assertions)]
     {
         use std::sync::LazyLock;
-        static CACHED: LazyLock<bool> = LazyLock::new(|| std::env::var_os("OXIDEAV_H264_DEBLOCK_TRACE").is_some());
+        static CACHED: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("OXIDEAV_H264_DEBLOCK_TRACE").is_some());
         return *CACHED;
     }
     #[cfg(not(debug_assertions))]
@@ -5279,14 +5308,7 @@ fn inter_residual_write(
             }
         }
     }
-    // Clip1Y — an 8-bit plane's store saturates to 0..=255 itself.
-    if bit_depth_y > 8 {
-        let max_y = (1i32 << bit_depth_y) - 1;
-        for v in out.iter_mut() {
-            *v = (*v).max(0).min(max_y);
-        }
-    }
-    writer.write_luma_mb(pic, out);
+    writer.write_luma_mb(pic, out, (1i32 << bit_depth_y) - 1);
 
     // -------- Chroma residual + write --------------------------------
     if chroma_array_type == 1 || chroma_array_type == 2 {
@@ -5890,7 +5912,10 @@ fn combine_partition(
                     let bp = l1.as_ptr().add(y * w);
                     let mut x = 0;
                     while x < end4 {
-                        vst1q_s32(dp.add(x), vrhaddq_s32(vld1q_s32(ap.add(x)), vld1q_s32(bp.add(x))));
+                        vst1q_s32(
+                            dp.add(x),
+                            vrhaddq_s32(vld1q_s32(ap.add(x)), vld1q_s32(bp.add(x))),
+                        );
                         x += 4;
                     }
                     for c in end4..w {
@@ -5910,7 +5935,10 @@ fn combine_partition(
                     let bp = l1.as_ptr().add(y * w);
                     let mut x = 0;
                     while x < end4 {
-                        let s = i32x4_add(i32x4_add(v128_load(ap.add(x).cast()), v128_load(bp.add(x).cast())), one);
+                        let s = i32x4_add(
+                            i32x4_add(v128_load(ap.add(x).cast()), v128_load(bp.add(x).cast())),
+                            one,
+                        );
                         v128_store(dp.add(x).cast(), i32x4_shr(s, 1));
                         x += 4;
                     }
@@ -7713,9 +7741,7 @@ fn derive_inter_partitions<R: RefPicProvider>(
             // §8.4.1.2.2 (spatial).
             let is_skip = matches!(mb.mb_type, BSkip);
             if !slice_header.direct_spatial_mv_pred_flag {
-                build_temporal_direct_partitions(
-                    sps, ref_pics, pic, grid, mb_addr, is_skip, parts,
-                );
+                build_temporal_direct_partitions(sps, ref_pics, pic, grid, mb_addr, is_skip, parts);
             } else {
                 build_spatial_direct_partitions(
                     sps,
@@ -7912,7 +7938,11 @@ fn derive_inter_partitions<R: RefPicProvider>(
         }
 
         // Should not arrive here — caller routes intra via the intra path.
-        other => return Err(ReconstructError::UnsupportedInterMbType(format!("{other:?}"))),
+        other => {
+            return Err(ReconstructError::UnsupportedInterMbType(format!(
+                "{other:?}"
+            )));
+        }
     }
     Ok(())
 }
@@ -8452,7 +8482,6 @@ fn build_temporal_direct_partitions<R: RefPicProvider>(
             });
         }
     }
-
 }
 
 /// §8.4.1.2.3 — derive temporal-direct partitions for one B_Direct_8x8
@@ -8982,8 +9011,9 @@ fn reconstruct_inter_chroma_residual(
         }
         let (_, mbh_c) = chroma_mb_dims(chroma_array_type);
         let n_c = (mbw_c * mbh_c) as usize;
-        writer.write_chroma_mb(pic, 0, &pred_cb[..n_c], mbw_c as usize, mbh_c as usize);
-        writer.write_chroma_mb(pic, 1, &pred_cr[..n_c], mbw_c as usize, mbh_c as usize);
+        // No residual: prediction already applied Clip1C.
+        writer.write_chroma_mb(pic, 0, &pred_cb[..n_c], u16::MAX as i32);
+        writer.write_chroma_mb(pic, 1, &pred_cr[..n_c], u16::MAX as i32);
         return Ok(());
     }
 
@@ -9096,14 +9126,7 @@ fn reconstruct_inter_chroma_residual(
                 }
             }
         }
-        // Clip1C — an 8-bit plane's store saturates to 0..=255 itself.
-        if bit_depth_c > 8 {
-            let max_c = (1i32 << bit_depth_c) - 1;
-            for v in out.iter_mut() {
-                *v = (*v).max(0).min(max_c);
-            }
-        }
-        writer.write_chroma_mb(pic, plane, out, mbw_c as usize, mbh_c as usize);
+        writer.write_chroma_mb(pic, plane, out, (1i32 << bit_depth_c) - 1);
     }
     let _ = c_mb_px;
     let _ = c_mb_py;
@@ -13697,7 +13720,7 @@ pub(crate) fn ft_validate_ref<R: RefPicProvider>(
 /// up to the first failing macroblock, and that failure.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ft_motion_pass<R: RefPicProvider>(
-    slice_data: &SliceData,
+    slice_data: &WorkSlice,
     slice_header: &SliceHeader,
     sps: &Sps,
     pps: &Pps,
@@ -13718,7 +13741,8 @@ pub(crate) fn ft_motion_pass<R: RefPicProvider>(
     let mut plan = FtSlicePlan::default();
     let mut partitions = Vec::new();
     let addrs = slice_header.first_mb_in_slice..;
-    for (curr_addr, (idx, mb)) in addrs.zip(slice_data.macroblocks.iter().enumerate()) {
+    for (curr_addr, idx) in addrs.zip(0..slice_data.len()) {
+        let mb = slice_data.block(idx);
         if curr_addr as usize >= grid.info.len() {
             break;
         }
@@ -13787,7 +13811,9 @@ pub(crate) fn ft_motion_pass<R: RefPicProvider>(
                 Ok(parts) => parts,
                 Err(e) => return (plan, Err(e)),
             };
-            if let Err(e) = ft_validate_inter_refs(&plan.motion[parts.clone()], ref_pics, chroma_array_type) {
+            if let Err(e) =
+                ft_validate_inter_refs(&plan.motion[parts.clone()], ref_pics, chroma_array_type)
+            {
                 return (plan, Err(e));
             }
             let (mb_x, mb_y) = grid.mb_xy(curr_addr);
@@ -13859,7 +13885,7 @@ pub(crate) fn ft_precheck_applies(slice_header: &SliceHeader, sps: &Sps, pps: &P
 /// Run the decoding-order checks of a slice on its own (see
 /// [`FtPrecheck`]).
 pub(crate) fn ft_precheck(
-    slice_data: &SliceData,
+    slice_data: &WorkSlice,
     slice_header: &SliceHeader,
     sps: &Sps,
     pps: &Pps,
@@ -14167,7 +14193,7 @@ pub(crate) fn ft_motion_stage(
             {
                 next.next();
                 match derive_mb_inter_motion(
-                    &w.sd.macroblocks[idx],
+                    w.sd.block(idx),
                     paddr,
                     &w.header,
                     &w.sps,
@@ -14208,7 +14234,7 @@ pub(crate) fn ft_motion_stage(
 /// macroblock of [`ft_motion_pass`]'s plan, written into `pic`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ft_inter_mb<R: RefPicProvider>(
-    slice_data: &SliceData,
+    slice_data: &WorkSlice,
     job: &InterMbJob,
     plan: &FtSlicePlan,
     slice_header: &SliceHeader,
@@ -14219,7 +14245,7 @@ pub(crate) fn ft_inter_mb<R: RefPicProvider>(
 ) -> Result<(), ReconstructError> {
     let curr_poc = pic.pic_order_cnt;
     synth_mb_inter(
-        &slice_data.macroblocks[job.idx],
+        slice_data.block(job.idx),
         job,
         &plan.motion,
         sps.chroma_array_type(),
@@ -14239,7 +14265,7 @@ pub(crate) fn ft_inter_mb<R: RefPicProvider>(
 /// macroblock of [`ft_motion_pass`]'s plan.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ft_intra_mb(
-    slice_data: &SliceData,
+    slice_data: &WorkSlice,
     (idx, addr, qp_y): (usize, u32, i32),
     slice_header: &SliceHeader,
     sps: &Sps,
@@ -14248,7 +14274,7 @@ pub(crate) fn ft_intra_mb(
     grid: &mut MbGrid,
 ) -> Result<(), ReconstructError> {
     reconstruct_mb_intra(
-        &slice_data.macroblocks[idx],
+        slice_data.block(idx),
         addr,
         qp_y,
         sps.chroma_array_type(),
@@ -16718,6 +16744,59 @@ mod tests {
                     y,
                     k
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn inter_stores_match_individual_clipped_samples_on_fields_bands_and_partial_blocks() {
+        let grid = MbGrid::new(2, 2);
+        for depth in 8..=14 {
+            let max = (1i32 << depth) - 1;
+            let values = [
+                i32::MIN,
+                -1,
+                0,
+                1,
+                127,
+                256,
+                max - 1,
+                max,
+                max + 1,
+                i32::MAX,
+            ];
+            let y: [i32; 256] = std::array::from_fn(|i| values[i % values.len()]);
+            for kind in [1, 2] {
+                let n = if kind == 1 { 64 } else { 128 };
+                for (width, height, field) in [(32, 32, false), (32, 32, true), (26, 26, true)] {
+                    let mut got = Picture::new(width, height, kind, depth, depth);
+                    let mut want = Picture::new(width, height, kind, depth, depth);
+                    let writer =
+                        MbWriter::new(&grid, 3, 16, if field { 1 } else { 16 }, field, field, kind);
+                    writer.write_luma_mb(&mut got, &y, max);
+                    writer.write_chroma_mb(&mut got, 0, &y[..n], max);
+                    writer.write_chroma_mb(&mut got, 1, &y[n..2 * n], u16::MAX as i32);
+                    for (i, &v) in y.iter().enumerate() {
+                        writer.set_luma(
+                            &mut want,
+                            (i % 16) as i32,
+                            (i / 16) as i32,
+                            v.clamp(0, max),
+                        );
+                    }
+                    for i in 0..n {
+                        writer.set_cb(
+                            &mut want,
+                            (i % 8) as i32,
+                            (i / 8) as i32,
+                            y[i].clamp(0, max),
+                        );
+                        writer.set_cr(&mut want, (i % 8) as i32, (i / 8) as i32, y[n + i]);
+                    }
+                    assert_eq!(got.luma, want.luma);
+                    assert_eq!(got.cb, want.cb);
+                    assert_eq!(got.cr, want.cr);
+                }
             }
         }
     }

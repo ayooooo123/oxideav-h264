@@ -46,13 +46,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use oxideav_core::Decoder;
 #[cfg(test)]
 use oxideav_core::PixelFormat;
 use oxideav_core::{
-    CodecId, CodecParameters, Error, Frame, Packet, Result, TimeBase, VideoFrame,
-    VideoPlane,
+    CodecId, CodecParameters, Error, Frame, Packet, Result, TimeBase, VideoFrame, VideoPlane,
 };
+use oxideav_core::{DecodedFrame, Decoder, VideoPicture};
 
 use crate::decoder::{Decoder as H264Driver, Event};
 use crate::dpb_output::{DpbOutput, OutputEntry};
@@ -60,7 +59,7 @@ use crate::frame_thread::{Deferred, FtProvider, FtRef, FtSliceWork, Pool, Shared
 use crate::mb_grid::MbGrid;
 use crate::out_shape::{OutShape, ShapeTraits};
 use crate::picture::Picture;
-use crate::poc::{derive_poc, PocResult, PocSlice, PocSps, PocState};
+use crate::poc::{PocResult, PocSlice, PocSps, PocState, derive_poc};
 use crate::recovery::Recovery;
 use crate::ref_list::{self, DpbEntry, MmcoOp as RefMmcoOp, PicStructure, RefMarking, RplmOp};
 use crate::ref_store::{RefPicProvider, RefPicStore};
@@ -96,15 +95,14 @@ struct SdInput {
 /// The parsed slice data, with the slice's decoding-order checks when
 /// it may decode under frame threading ([`reconstruct::FtPrecheck`]).
 type SdResult =
-    std::result::Result<(slice_data::SliceData, Option<reconstruct::FtPrecheck>), String>;
+    std::result::Result<(slice_data::WorkSlice, Option<reconstruct::FtPrecheck>), String>;
 
 /// A slice-data parse queued on the pool when its NAL unit arrived.
 type SdTask = Deferred<SdInput, SdResult>;
 
 fn parse_sd(i: SdInput) -> SdResult {
-    let sd =
-        slice_data::parse_slice_data(&i.rbsp, i.cursor.0, i.cursor.1, &i.header, &i.sps, &i.pps)
-            .map_err(|e| e.to_string())?;
+    let sd = slice_data::parse_worker_slice(&i.rbsp, i.cursor, &i.header, &i.sps, &i.pps)
+        .map_err(|e| e.to_string())?;
     let pre = reconstruct::ft_precheck_applies(&i.header, &i.sps, &i.pps)
         .then(|| reconstruct::ft_precheck(&sd, &i.header, &i.sps, &i.pps));
     Ok((sd, pre))
@@ -505,7 +503,7 @@ pub struct H264CodecDecoder {
     /// The first frame of a new shape, held back for one
     /// `receive_frame` call while the `Frame::StreamParams` event
     /// announcing its shape is returned in front of it.
-    held_frame: Option<VideoFrame>,
+    held_frame: Option<DisplayFrame>,
 }
 
 impl H264CodecDecoder {
@@ -1084,8 +1082,8 @@ impl H264CodecDecoder {
             return;
         };
         for (sub, queue) in scp.subs.iter_mut().zip(scp.queues.iter_mut()) {
-            while let Ok(shaped) = sub.receive_shaped() {
-                queue.push_back(shaped);
+            while let Ok((frame, shape)) = sub.receive_shaped() {
+                queue.push_back((frame.into_video(), shape));
             }
         }
         while scp.queues.iter().all(|q| !q.is_empty()) {
@@ -1487,13 +1485,13 @@ impl H264CodecDecoder {
         // The slice-data parse queued when the NAL unit arrived (frame
         // threading) is the same §7.3.4 parse of the same inputs.
         let queued = self.pending_sd.take();
-        let (sd, precheck) = match (&dp, queued) {
+        let (mut sd, precheck) = match (&dp, queued) {
             (None, Some(task)) => task
                 .take()
                 .unwrap_or_else(|| Err("slice data parser panicked".to_string())),
             (None, None) => {
                 slice_data::parse_slice_data(rbsp, cursor.0, cursor.1, header, sps, pps)
-                    .map(|sd| (sd, None))
+                    .map(|sd| (sd.into(), None))
                     .map_err(|e| e.to_string())
             }
             (Some((b, c)), _) => slice_data::parse_slice_data_partitioned(
@@ -1506,7 +1504,7 @@ impl H264CodecDecoder {
                 sps,
                 pps,
             )
-            .map(|sd| (sd, None))
+            .map(|sd| (sd.into(), None))
             .map_err(|e| e.to_string()),
         }
         .map_err(|e| Error::invalid(format!("h264 slice_data: {e}")))?;
@@ -1932,10 +1930,14 @@ impl H264CodecDecoder {
             list_0_pair_keys: l0_pair_keys,
             list_1_pair_keys: l1_pair_keys,
         };
-        let new_grid = || MbGrid::new(
-            in_progress.sps.pic_width_in_mbs(),
-            in_progress.sps.pic_height_in_mbs(in_progress.first_header.field_pic_flag),
-        );
+        let new_grid = || {
+            MbGrid::new(
+                in_progress.sps.pic_width_in_mbs(),
+                in_progress
+                    .sps
+                    .pic_height_in_mbs(in_progress.first_header.field_pic_flag),
+            )
+        };
         let recon = if ft_slice {
             // Frame threading — the decoding-order part now; the sample
             // stage later, on the pool, with owned reference handles.
@@ -1971,7 +1973,7 @@ impl H264CodecDecoder {
             };
             let ft = self.ft.as_ref().expect("frame threading active");
             let refs = ft_provider(provider, &self.ref_store, &ft.slots);
-            let mb_field_decoding_flags = sd.mb_field_decoding_flags.clone();
+            let mb_field_decoding_flags = std::mem::take(&mut sd.mb_field_decoding_flags);
             in_progress
                 .ft
                 .as_mut()
@@ -1987,6 +1989,7 @@ impl H264CodecDecoder {
                 });
             res.map(|()| mb_field_decoding_flags)
         } else {
+            let sd = sd.into_dense();
             reconstruct::reconstruct_slice_no_deblock_threaded(
                 &sd,
                 header,
@@ -1995,7 +1998,11 @@ impl H264CodecDecoder {
                 &provider,
                 &mut in_progress.pic,
                 in_progress.grid.get_or_insert_with(new_grid),
-                if cfg!(target_arch = "wasm32") { 1 } else { self.threads },
+                if cfg!(target_arch = "wasm32") {
+                    1
+                } else {
+                    self.threads
+                },
             )
             .map(|()| sd.mb_field_decoding_flags)
         };
@@ -2283,7 +2290,12 @@ impl H264CodecDecoder {
         // converted now so the picture itself can move into the
         // reference store instead of being copied.
         let mut early_vf = if ft_planes.is_none() && !first_header.field_pic_flag {
-            Some(picture_to_video_frame(&mut pic, pts, sps.frame_crop_margins(), is_reference))
+            Some(picture_to_video_frame(
+                &mut pic,
+                pts,
+                sps.frame_crop_margins(),
+                is_reference,
+            ))
         } else {
             None
         };
@@ -2471,9 +2483,9 @@ impl H264CodecDecoder {
         let out = match (&ft_planes, early_vf.take()) {
             (Some(planes), _) => OutPic::Pending(planes.clone()),
             (None, Some((vf, _, _))) => OutPic::Ready(vf),
-            (None, None) => {
-                OutPic::Ready(picture_to_video_frame(&mut pic, pts, sps.frame_crop_margins(), false).0)
-            }
+            (None, None) => OutPic::Ready(
+                picture_to_video_frame(&mut pic, pts, sps.frame_crop_margins(), false).0,
+            ),
         };
         let entry = OutputEntry {
             picture: OutputPicture {
@@ -2515,11 +2527,14 @@ impl H264CodecDecoder {
                 // Min(TopFieldOrderCnt, BottomFieldOrderCnt).
                 let frame_poc = prev.field_poc.min(field.field_poc);
                 let frame_pts = prev.pts.or(field.pts);
-                let (frame, width, height) = picture_to_video_frame(&mut frame, frame_pts, field.crop, false);
+                let (frame, width, height) =
+                    picture_to_video_frame(&mut frame, frame_pts, field.crop, false);
                 let entry = OutputEntry {
                     picture: OutputPicture {
                         frame: OutPic::Ready(frame),
-                        shape: field.traits.shape(width, height, FrameCropMargins::default()),
+                        shape: field
+                            .traits
+                            .shape(width, height, FrameCropMargins::default()),
                         entry: prev.entry || field.entry,
                     },
                     pic_order_cnt: frame_poc,
@@ -2544,11 +2559,14 @@ impl H264CodecDecoder {
     fn emit_unpaired_field(&mut self, mut field: PendingField) {
         // A lone field is half the frame's height: the vertical
         // cropping margins shrink with it.
-        let (frame, width, height) = picture_to_video_frame(&mut field.pic, field.pts, field.crop.for_field(), false);
+        let (frame, width, height) =
+            picture_to_video_frame(&mut field.pic, field.pts, field.crop.for_field(), false);
         let entry = OutputEntry {
             picture: OutputPicture {
                 frame: OutPic::Ready(frame),
-                shape: field.traits.shape(width, height, FrameCropMargins::default()),
+                shape: field
+                    .traits
+                    .shape(width, height, FrameCropMargins::default()),
                 entry: field.entry,
             },
             pic_order_cnt: field.field_poc,
@@ -2652,7 +2670,13 @@ impl H264CodecDecoder {
         };
         for i in 0..count {
             let frame_num = number.wrapping_sub(count - i) & mask;
-            ref_list::sliding_window_marking(&mut self.dpb_entries, limit, frame_num, modulus, None);
+            ref_list::sliding_window_marking(
+                &mut self.dpb_entries,
+                limit,
+                frame_num,
+                modulus,
+                None,
+            );
             self.dpb_entries.retain(DpbEntry::is_any_field_ref);
             let poc = first_poc.saturating_add(2 * i as i32);
             let key = self.mint_dpb_key();
@@ -2681,7 +2705,11 @@ impl H264CodecDecoder {
         if !self.dpb_entries.is_empty() {
             self.ft_materialize();
             let (units, pairs) = ref_list::collapse_field_pairs(&self.dpb_entries);
-            if let Some(unit) = units.iter().rev().find(|u| u.marking == RefMarking::ShortTerm) {
+            if let Some(unit) = units
+                .iter()
+                .rev()
+                .find(|u| u.marking == RefMarking::ShortTerm)
+            {
                 if let Some(pair) = pairs.iter().find(|p| p.unit_key == unit.dpb_key) {
                     if let (Some(top), Some(bottom)) = (
                         self.ref_store.get_by_key(pair.top_key),
@@ -3151,8 +3179,15 @@ impl Decoder for H264CodecDecoder {
     }
 
     fn receive_frame(&mut self) -> Result<Frame> {
+        Ok(match self.receive_decoded()? {
+            DecodedFrame::Owned(frame) => frame,
+            DecodedFrame::Picture(pic) => Frame::Video(pic.to_video_frame()),
+        })
+    }
+
+    fn receive_decoded(&mut self) -> Result<DecodedFrame> {
         if let Some(vf) = self.held_frame.take() {
-            return Ok(Frame::Video(vf));
+            return Ok(vf.into_decoded());
         }
         let (vf, shape) = self.receive_shaped()?;
         // The description changes together with the first frame of a
@@ -3169,11 +3204,11 @@ impl Decoder for H264CodecDecoder {
             // held for the next call.
             self.params_generation = self.params_generation.wrapping_add(1);
             self.held_frame = Some(vf);
-            return Ok(Frame::StreamParams(Box::new(
+            return Ok(DecodedFrame::Owned(Frame::StreamParams(Box::new(
                 shape.to_params(&self.codec_id),
-            )));
+            ))));
         }
-        Ok(Frame::Video(vf))
+        Ok(vf.into_decoded())
     }
 
     fn output_params(&self) -> Option<CodecParameters> {
@@ -3229,7 +3264,7 @@ impl H264CodecDecoder {
     }
 
     /// The next output frame (§C.4 order) with its description.
-    fn receive_shaped(&mut self) -> Result<(VideoFrame, OutShape)> {
+    fn receive_shaped(&mut self) -> Result<(DisplayFrame, OutShape)> {
         loop {
             // §C.4 — bumped / already-released pictures come out first
             // in the order the bumping process produced them. A picture
@@ -3243,14 +3278,18 @@ impl H264CodecDecoder {
                 }
                 let out = self.ready.pop_front().expect("front exists");
                 let frame = match out.frame {
-                    OutPic::Ready(vf) => Some(vf),
+                    OutPic::Ready(vf) => Some(DisplayFrame::Packed(vf)),
                     OutPic::Pending(planes) => {
-                        if planes.wait_done() { planes.take_output() } else { None }
+                        if planes.wait_done() {
+                            planes.take_output()
+                        } else {
+                            None
+                        }
                     }
                 };
-                return frame.map(|vf| (vf, out.shape)).ok_or_else(|| Error::invalid(
-                    "h264: frame-threaded reconstruction of a picture failed"
-                ));
+                return frame.map(|vf| (vf, out.shape)).ok_or_else(|| {
+                    Error::invalid("h264: frame-threaded reconstruction of a picture failed")
+                });
             }
             // Try a conservative bump on the output DPB. Per §C.4 / the
             // `pop_ready` semantics, this only yields a picture when the
@@ -3274,7 +3313,6 @@ impl H264CodecDecoder {
             return Err(Error::NeedMore);
         }
     }
-
 }
 
 impl H264CodecDecoder {
@@ -3505,17 +3543,11 @@ impl H264CodecDecoder {
                     pps: &pps,
                     mb_field_flags: &mb_field_flags,
                 });
-                if crate::frame_thread::run_pixels(
-                    &mut samples,
-                    &mut grid,
-                    &ftp.works,
-                    db,
-                    publish,
-                ) {
+                if crate::frame_thread::run_pixels(&mut samples, &mut grid, &ftp.works, db, publish)
+                {
                     drop(ftp);
                     drop(grid);
-                    let vf = picture_to_video_frame(&mut samples, pts, crop, false).0;
-                    planes.finish(Some(vf));
+                    planes.finish(DisplayFrame::from_worker(samples, pts, crop));
                 } else {
                     planes.abort();
                 }
@@ -3638,7 +3670,6 @@ impl H264CodecDecoder {
         self.scp = None;
         Ok(())
     }
-
 }
 
 /// §8.4.1.2.3 — snapshot the per-4x4-block motion data from the
@@ -3739,24 +3770,8 @@ fn picture_to_video_frame(
     keep_samples: bool,
 ) -> (VideoFrame, u32, u32) {
     let w = pic.width_in_samples as usize;
-    let h = pic.height_in_samples as usize;
     let cw = pic.chroma_width() as usize;
-
-    // §7.4.2.1.1 — the output is the cropping rectangle of the decoded
-    // picture. The margins are luma samples; the chroma margins follow
-    // from SubWidthC / SubHeightC (Table 6-1). `CropUnitX` /
-    // `CropUnitY` are multiples of the subsampling factors, so the
-    // divisions are exact. Margins are clamped so a malformed SPS can
-    // never index past the picture (the parser rejects such SPSs).
-    let left = (crop.left as usize).min(w);
-    let top = (crop.top as usize).min(h);
-    let out_w = w - left - (crop.right as usize).min(w - left);
-    let out_h = h - top - (crop.bottom as usize).min(h - top);
-    let (sub_w, sub_h) = match pic.chroma_array_type {
-        1 => (2, 2),
-        2 => (2, 1),
-        _ => (1, 1),
-    };
+    let ((left, top, out_w, out_h), (sub_w, sub_h)) = display_window(pic, crop);
 
     // Samples wider than 8-bit are stored as little-endian u16 (two
     // bytes per sample) — matches the `Yuv*P10Le` / `Yuv*P12Le` layouts
@@ -3790,7 +3805,11 @@ fn picture_to_video_frame(
         let x0 = x0.min(x1);
         let row_range = |r: usize| r * stride + x0..r * stride + x1;
         let rows_out = rows.saturating_sub(y0).min(rect_h);
-        if !keep_samples && !wide && x0 == 0 && y0 == 0 && x1 == stride
+        if !keep_samples
+            && !wide
+            && x0 == 0
+            && y0 == 0
+            && x1 == stride
             && let Samples::U8(v) = src
         {
             // Includes the common 1088-line coded frame with 1080 visible lines.
@@ -3800,7 +3819,11 @@ fn picture_to_video_frame(
         if wide && let Samples::U16(v) = src {
             let mut words = Vec::with_capacity(rows_out * (x1 - x0));
             for r in y0..y0 + rows_out {
-                words.extend(v[row_range(r)].iter().map(|&s| s.min(max as u16).to_le_bytes()));
+                words.extend(
+                    v[row_range(r)]
+                        .iter()
+                        .map(|&s| s.min(max as u16).to_le_bytes()),
+                );
             }
             return words.into_flattened();
         }
@@ -3833,10 +3856,23 @@ fn picture_to_video_frame(
         out
     }
 
-    let luma_data = pack(&mut pic.luma, w, left, top, out_w, out_h, luma_wide, luma_max, keep_samples);
+    let luma_data = pack(
+        &mut pic.luma,
+        w,
+        left,
+        top,
+        out_w,
+        out_h,
+        luma_wide,
+        luma_max,
+        keep_samples,
+    );
     let luma_stride = if luma_wide { out_w * 2 } else { out_w };
     let mut planes = Vec::with_capacity(if pic.chroma_array_type == 0 { 1 } else { 3 });
-    planes.push(VideoPlane { stride: luma_stride, data: luma_data });
+    planes.push(VideoPlane {
+        stride: luma_stride,
+        data: luma_data,
+    });
     if pic.chroma_array_type != 0 {
         let (cx, cy) = (left / sub_w, top / sub_h);
         let (ow, oh) = (out_w / sub_w, out_h / sub_h);
@@ -3844,7 +3880,17 @@ fn picture_to_video_frame(
         for src in [&mut pic.cb, &mut pic.cr] {
             planes.push(VideoPlane {
                 stride: chroma_stride,
-                data: pack(src, cw, cx, cy, ow, oh, chroma_wide, chroma_max, keep_samples),
+                data: pack(
+                    src,
+                    cw,
+                    cx,
+                    cy,
+                    ow,
+                    oh,
+                    chroma_wide,
+                    chroma_max,
+                    keep_samples,
+                ),
             });
         }
     }
@@ -3852,6 +3898,132 @@ fn picture_to_video_frame(
     (VideoFrame { pts, planes }, out_w as u32, out_h as u32)
 }
 
+/// Visible luma rectangle and chroma divisors for both output APIs.
+fn display_window(
+    pic: &Picture,
+    crop: FrameCropMargins,
+) -> ((usize, usize, usize, usize), (usize, usize)) {
+    let w = pic.width_in_samples as usize;
+    let h = pic.height_in_samples as usize;
+    let left = (crop.left as usize).min(w);
+    let top = (crop.top as usize).min(h);
+    let width = w - left - (crop.right as usize).min(w - left);
+    let height = h - top - (crop.bottom as usize).min(h - top);
+    // §7.4.2.1.1: CropUnitX/Y are multiples of the subsampling factors.
+    let sub = match pic.chroma_array_type {
+        1 => (2, 2),
+        2 => (2, 1),
+        _ => (1, 1),
+    };
+    ((left, top, width, height), sub)
+}
+
+pub(crate) enum DisplayFrame {
+    Packed(VideoFrame),
+    Native(Box<WidePicture>),
+}
+
+impl DisplayFrame {
+    fn from_worker(mut pic: Picture, pts: Option<i64>, crop: FrameCropMargins) -> Self {
+        // Worker reference bands are already published independently.
+        // Move only sample storage, not the picture's motion grids or lists.
+        if cfg!(target_endian = "little")
+            && pic.bit_depth_luma > 8
+            && (pic.chroma_array_type == 0 || pic.bit_depth_chroma > 8)
+        {
+            let ((x, y, w, h), (sx, sy)) = display_window(&pic, crop);
+            let count = if pic.chroma_array_type == 0 { 1 } else { 3 };
+            let strides = [pic.width_in_samples as usize, pic.chroma_width() as usize];
+            if w >= sx && h >= sy {
+                let mut planes = Vec::with_capacity(count);
+                for (i, buf) in [&mut pic.luma, &mut pic.cb, &mut pic.cr]
+                    .into_iter()
+                    .take(count)
+                    .enumerate()
+                {
+                    let chroma = i != 0;
+                    let (sw, sh) = if chroma { (sx, sy) } else { (1, 1) };
+                    let stride = strides[usize::from(chroma)];
+                    let depth = if chroma {
+                        pic.bit_depth_chroma
+                    } else {
+                        pic.bit_depth_luma
+                    };
+                    let Samples::U16(mut data) = std::mem::take(buf) else {
+                        unreachable!("wide component has 16-bit storage")
+                    };
+                    let max = ((1u32 << depth) - 1) as u16;
+                    for sample in &mut data {
+                        *sample = (*sample).min(max);
+                    }
+                    planes.push(WidePlane {
+                        data,
+                        stride,
+                        start: y / sh * stride + x / sw,
+                        width: w / sw,
+                        rows: h / sh,
+                    });
+                }
+                return Self::Native(Box::new(WidePicture { planes, pts }));
+            }
+        }
+        Self::Packed(picture_to_video_frame(&mut pic, pts, crop, false).0)
+    }
+
+    fn into_decoded(self) -> DecodedFrame {
+        match self {
+            Self::Packed(frame) => DecodedFrame::Owned(Frame::Video(frame)),
+            Self::Native(pic) => DecodedFrame::Picture(pic),
+        }
+    }
+
+    fn into_video(self) -> VideoFrame {
+        match self {
+            Self::Packed(frame) => frame,
+            Self::Native(pic) => pic.to_video_frame(),
+        }
+    }
+}
+
+struct WidePlane {
+    data: Vec<u16>,
+    stride: usize,
+    start: usize,
+    width: usize,
+    rows: usize,
+}
+
+pub(crate) struct WidePicture {
+    planes: Vec<WidePlane>,
+    pts: Option<i64>,
+}
+
+impl VideoPicture for WidePicture {
+    fn pts(&self) -> Option<i64> {
+        self.pts
+    }
+
+    fn plane_count(&self) -> usize {
+        self.planes.len()
+    }
+
+    fn rows(&self, plane: usize) -> usize {
+        self.planes.get(plane).map_or(0, |p| p.rows)
+    }
+
+    fn row(&self, plane: usize, row: usize) -> Option<&[u8]> {
+        let p = self.planes.get(plane)?;
+        if row >= p.rows {
+            return None;
+        }
+        let start = p.start + row * p.stride;
+        Some(bytemuck::cast_slice(p.data.get(start..start + p.width)?))
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.planes.iter().map(|p| p.data.capacity() * 2).sum()
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -3884,8 +4056,11 @@ mod tests {
                     data: vec![tag],
                 }],
             }),
-            shape: ShapeTraits { pixel_format: Some(PixelFormat::Gray8), ..Default::default() }
-                .shape(1, 1, FrameCropMargins::default()),
+            shape: ShapeTraits {
+                pixel_format: Some(PixelFormat::Gray8),
+                ..Default::default()
+            }
+            .shape(1, 1, FrameCropMargins::default()),
             entry: true,
         }
     }
@@ -4620,12 +4795,16 @@ mod tests {
         for (tag, poc) in [(0, 0), (1, 4), (2, 2)] {
             let mut picture = vf(tag);
             picture.entry = tag == 2;
-            assert!(dec.output_dpb.push(OutputEntry {
-                picture,
-                pic_order_cnt: poc,
-                frame_num: u32::from(tag),
-                needed_for_output: true,
-            }).is_none());
+            assert!(
+                dec.output_dpb
+                    .push(OutputEntry {
+                        picture,
+                        pic_order_cnt: poc,
+                        frame_num: u32::from(tag),
+                        needed_for_output: true,
+                    })
+                    .is_none()
+            );
         }
         dec.flush().unwrap();
         assert_eq!(vf_tag(&dec.receive_frame().unwrap()), 2);
@@ -5078,7 +5257,10 @@ mod tests {
             field_poc,
             pts,
             crop,
-            traits: ShapeTraits { pixel_format: Some(PixelFormat::Yuv420P), ..Default::default() },
+            traits: ShapeTraits {
+                pixel_format: Some(PixelFormat::Yuv420P),
+                ..Default::default()
+            },
             entry: true,
         }
     }
@@ -5239,9 +5421,15 @@ mod tests {
         pic.luma.fill_with(|i| (i / 32) as i32);
         pic.cb.fill_with(|i| (i / 16 + 50) as i32);
         pic.cr.fill_with(|i| (i / 16 + 90) as i32);
-        let crop = FrameCropMargins { bottom: 8, ..Default::default() };
+        let crop = FrameCropMargins {
+            bottom: 8,
+            ..Default::default()
+        };
         let (reference, _, _) = picture_to_video_frame(&mut pic, Some(7), crop, true);
-        assert_eq!((pic.luma.len(), pic.cb.len(), pic.cr.len()), (1024, 256, 256));
+        assert_eq!(
+            (pic.luma.len(), pic.cb.len(), pic.cr.len()),
+            (1024, 256, 256)
+        );
         let Samples::U8(y) = &pic.luma else { panic!() };
         assert_eq!(y[1023], 31);
         let original = y.as_ptr();
@@ -5251,6 +5439,45 @@ mod tests {
         for (i, last) in [23, 61, 101].into_iter().enumerate() {
             assert_eq!(output.planes[i].data.last(), Some(&last));
             assert_eq!(output.planes[i].data, reference.planes[i].data);
+        }
+    }
+
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn worker_picture_keeps_cropped_wide_rows_and_clipping() {
+        for depth in [10, 12, 14] {
+            for chroma in 0..=3 {
+                let mut pic = Picture::new(32, 32, chroma, depth, depth);
+                pic.luma.fill_with(|i| (i * 29) as i32);
+                pic.cb.fill_with(|i| (i * 37) as i32);
+                pic.cr.fill_with(|i| (i * 41) as i32);
+                let crop = FrameCropMargins {
+                    left: 2,
+                    top: 4,
+                    right: 4,
+                    bottom: 6,
+                };
+                let (expected, _, _) = picture_to_video_frame(&mut pic, Some(17), crop, true);
+                let Samples::U16(words) = &pic.luma else {
+                    panic!()
+                };
+                let first = words[4 * 32 + 2..].as_ptr().cast::<u8>();
+                let DisplayFrame::Native(view) = DisplayFrame::from_worker(pic, Some(17), crop)
+                else {
+                    panic!("expected wide output")
+                };
+                assert_eq!(view.row(0, 0).unwrap().as_ptr(), first);
+                assert_eq!(view.pts(), Some(17));
+                assert_eq!(view.plane_count(), expected.planes.len());
+                assert!(view.row(expected.planes.len(), 0).is_none());
+                for (p, plane) in expected.planes.iter().enumerate() {
+                    assert_eq!(view.rows(p), plane.data.len() / plane.stride);
+                    assert!(view.row(p, view.rows(p)).is_none());
+                    for (y, bytes) in plane.data.chunks_exact(plane.stride).enumerate() {
+                        assert_eq!(view.row(p, y), Some(bytes));
+                    }
+                }
+            }
         }
     }
 
@@ -5404,7 +5631,10 @@ mod tests {
 
         // Only one frame of samples for the entire jump.
         assert_eq!(dec.ref_picture_count(), 3);
-        let first = dec.ref_store.get_by_key(dec.dpb_entries[0].dpb_key).unwrap();
+        let first = dec
+            .ref_store
+            .get_by_key(dec.dpb_entries[0].dpb_key)
+            .unwrap();
         for e in &dec.dpb_entries {
             let pic = dec.ref_store.get_by_key(e.dpb_key).expect("stored");
             assert!(std::ptr::eq(first, pic));
@@ -5432,7 +5662,10 @@ mod tests {
         dec.previous_reference = Some(14);
         dec.infer_missing_references(&sps, 1);
         assert_eq!(
-            dec.dpb_entries.iter().map(|e| e.frame_num).collect::<Vec<_>>(),
+            dec.dpb_entries
+                .iter()
+                .map(|e| e.frame_num)
+                .collect::<Vec<_>>(),
             [15, 0]
         );
         let next = dec.next_dpb_key;
