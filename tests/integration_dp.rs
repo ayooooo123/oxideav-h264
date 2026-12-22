@@ -207,6 +207,57 @@ fn dp_partitioned_si_picture_keeps_the_switching_identity() {
     assert_eq!(frames_single[1].0, frames_a[1].0, "single SI luma identity");
 }
 
+#[test]
+fn reset_between_partitions_preserves_the_next_idr_and_timestamp() {
+    use oxideav_h264::avcc::{AvcDecoderConfigurationRecord, annex_b_to_length_prefixed};
+
+    let cfg = SpConfig {
+        width: W as u32,
+        height: H as u32,
+        qp: 24,
+        qs: 24,
+        deblock: false,
+    };
+    let extra = AvcDecoderConfigurationRecord::from_annex_b(&sp_parameter_sets(&cfg))
+        .unwrap()
+        .with_length_size(4)
+        .to_bytes()
+        .unwrap();
+    let (y, u, v) = source_frame(0);
+    let (y1, u1, v1) = source_frame(1);
+    let anchor = encode_ipcm_idr(&cfg, &y, &u, &v);
+    let idr = annex_b_to_length_prefixed(&anchor, 4, false).unwrap();
+    let dual = encode_sp_dual_form_picture(&cfg, (&y1, &u1, &v1), (&y, &u, &v), 1, 2, 2, 5);
+    let parts = split_nals(&dual.partitioned_annex_b);
+    assert_eq!(parts[0][0] & 31, 2);
+    let mut part_a = (parts[0].len() as u32).to_be_bytes().to_vec();
+    part_a.extend_from_slice(&parts[0]);
+    let packet =
+        |data: &[u8], pts| Packet::new(0, TimeBase::new(1, 25), data.to_vec()).with_pts(pts);
+    for threads in [1, 4] {
+        let mut dec = H264CodecDecoder::new(CodecId::new("h264"));
+        dec.set_threads(threads);
+        dec.consume_extradata(&extra).unwrap();
+        dec.send_packet(&packet(&idr, 0)).unwrap();
+        dec.send_packet(&packet(&part_a, 1)).unwrap();
+        assert_eq!(dec.decode_error_count(), 0);
+        dec.reset().unwrap();
+        // No in-band parameter sets or delimiter before the new IDR.
+        dec.send_packet(&packet(&idr, 900)).unwrap();
+        dec.flush().unwrap();
+        assert_eq!(dec.decode_error_count(), 0, "budget {threads}");
+        let Frame::Video(frame) = dec.receive_frame().unwrap() else {
+            panic!("expected an IDR");
+        };
+        assert_eq!(frame.pts, Some(900));
+        assert_eq!(frame.planes.len(), 3);
+        for (plane, expected) in frame.planes.iter().zip([&y, &u, &v]) {
+            assert_eq!(&plane.data[..], &expected[..]);
+        }
+        assert!(matches!(dec.receive_frame(), Err(oxideav_core::Error::Eof)));
+    }
+}
+
 /// Gate 3 — losing a required partition is a decode ERROR, never a
 /// silent mis-decode: dropping the partition-C NAL (whose residual
 /// the partition-A category-2 elements call for) must surface as an

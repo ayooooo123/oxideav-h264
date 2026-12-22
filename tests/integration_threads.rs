@@ -139,6 +139,39 @@ fn budget_change_and_reset_mid_stream() {
 }
 
 #[test]
+fn first_displayable_picture_needs_no_more_input_than_serial() {
+    let bytes = include_bytes!("fixtures/x264_testsrc_128x96_25f.h264");
+    let nals = split_nals(bytes);
+    let first = |dec: &mut H264CodecDecoder| {
+        for (i, nal) in nals.iter().enumerate() {
+            let packet = Packet::new(0, TimeBase::new(1, 25), nal.to_vec()).with_pts(i as i64);
+            dec.send_packet(&packet).unwrap();
+            match dec.receive_frame() {
+                Ok(Frame::Video(frame)) => return (i, frame),
+                Err(oxideav_core::Error::NeedMore) => continue,
+                _ => panic!("unexpected output at NAL {i}"),
+            }
+        }
+        panic!("no picture before flush");
+    };
+    let (cut, expected) = first(&mut H264CodecDecoder::new(CodecId::new("h264")));
+    for threads in [2, 8] {
+        let mut dec = H264CodecDecoder::new(CodecId::new("h264"));
+        dec.set_threads(threads);
+        for _ in 0..2 {
+            let (at, got) = first(&mut dec);
+            assert_eq!(at, cut, "first output at {threads} threads");
+            assert_eq!(got.pts, expected.pts);
+            assert_eq!(got.planes.len(), expected.planes.len());
+            for (a, b) in got.planes.iter().zip(&expected.planes) {
+                assert_eq!(a.data, b.data);
+            }
+            dec.reset().unwrap();
+        }
+    }
+}
+
+#[test]
 fn x264_p_b_stream_is_thread_invariant() {
     assert_thread_invariant("x264_testsrc_128x96_25f.h264");
 }
