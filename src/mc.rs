@@ -442,6 +442,56 @@ pub(crate) fn chroma(
         gather(src, int_x, int_y, w, h, dst, dst_stride);
         return;
     }
+    // When a whole row fits, filter directly from the stored samples.
+    // Adjacent output rows share one horizontal sum. Keep it unrounded
+    // until the final six-bit shift in eq. 8-270.
+    let (xf, yf) = (i32::from(x_frac), i32::from(y_frac));
+    if int_x >= 0 && (int_x as usize) + w < src.width() {
+        let row = |r: usize| {
+            let y = (int_y + r as i32).clamp(0, src.height() as i32 - 1) as usize;
+            match *src {
+                PlaneSrc::Flat { data, stride, .. } => (data, y * stride + int_x as usize),
+                PlaneSrc::Banded { bands, band_rows, width, .. } => {
+                    let data = bands[y / band_rows].get().expect("reference band read before it was published");
+                    (data.as_ref(), (y % band_rows) * width + int_x as usize)
+                }
+            }
+        };
+        #[inline(always)]
+        fn rows<'a, const W: usize>(
+            row: impl Fn(usize) -> (SamplesRef<'a>, usize),
+            h: usize, xf: i32, yf: i32, dst: &mut [i32], stride: usize,
+        ) {
+            #[inline(always)]
+            fn mix<S: Sample, const W: usize>(s: &[S], xf: i32) -> [i32; W] {
+                let s = &s[..W + 1];
+                std::array::from_fn(|x| (s[x].get() << 3) + xf * (s[x + 1].get() - s[x].get()))
+            }
+            let horizontal = |r| -> [i32; W] {
+                let (data, pos) = row(r);
+                match data {
+                    SamplesRef::U8(s) => mix(&s[pos..], xf),
+                    SamplesRef::U16(s) => mix(&s[pos..], xf),
+                }
+            };
+            let mut above = horizontal(0);
+            for y in 0..h {
+                let below = horizontal(y + 1);
+                let out = &mut dst[y * stride..][..W];
+                for x in 0..W {
+                    out[x] = ((above[x] << 3) + yf * (below[x] - above[x]) + 32) >> 6;
+                }
+                above = below;
+            }
+        }
+        match w {
+            2 => return rows::<2>(row, h, xf, yf, dst, dst_stride),
+            4 => return rows::<4>(row, h, xf, yf, dst, dst_stride),
+            8 => return rows::<8>(row, h, xf, yf, dst, dst_stride),
+            16 => return rows::<16>(row, h, xf, yf, dst, dst_stride),
+            _ => {}
+        }
+    }
     let ws = w + 1;
     let mut win = [0i32; 17 * 17];
     gather(src, int_x, int_y, ws, h + 1, &mut win, ws);
@@ -466,8 +516,6 @@ pub(crate) fn chroma(
     {
         return;
     }
-    let xf = x_frac as i32;
-    let yf = y_frac as i32;
     let c00 = (8 - xf) * (8 - yf);
     let c10 = xf * (8 - yf);
     let c01 = (8 - xf) * yf;
@@ -494,6 +542,39 @@ mod tests {
                 ((s >> 16) & 0xFF) as i32
             })
             .collect()
+    }
+
+    #[test]
+    fn chroma_rounds_once_across_wide_samples_and_padded_rows() {
+        let (width, stride, height) = (23, 27, 19);
+        for depth in [10, 12, 14, 16] {
+            let max = (1 << depth) - 1;
+            let input: Vec<i32> = (0..stride * height)
+                .map(|n| match n % 4 {
+                    0 => 0,
+                    1 => max,
+                    _ => (n as i32 * 701) & max,
+                })
+                .collect();
+            let stored = Samples::from_i32(&input, depth);
+            let src = PlaneSrc::Flat { data: stored.as_ref(), stride, width, height };
+            for (w, h) in [(2, 4), (4, 2), (8, 8), (16, 16), (5, 7)] {
+                for (x, y) in [(2, 1), (-2, -1), (21, 17)] {
+                    for xf in 0..8 {
+                        for yf in 0..8 {
+                            let mut got = [-1; 19 * 16];
+                            let mut want = got;
+                            chroma(&src, x, y, xf, yf, w, h, &mut got, 19);
+                            crate::simd::scalar::interpolate_chroma(
+                                &input, stride, width, height, x, y, xf, yf, w as u32, h as u32,
+                                depth, &mut want, 19,
+                            ).unwrap();
+                            assert_eq!(got, want, "{depth}-bit {w}x{h} at {x},{y}, phase {xf},{yf}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The window kernels equal the reference per-sample clamped
