@@ -46,7 +46,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use oxideav_core::Decoder;
+use oxideav_core::{DecodedFrame, Decoder, VideoPicture};
 #[cfg(test)]
 use oxideav_core::PixelFormat;
 use oxideav_core::{
@@ -75,7 +75,9 @@ use crate::{reconstruct, slice_data};
 /// being reconstructed on the frame-threading pool.
 enum OutPic {
     Ready(VideoFrame),
-    Pending(Arc<SharedPlanes>),
+    Pending { planes: Arc<SharedPlanes>, discard: bool },
+    /// Keep the serial picture's place in the output order during preroll.
+    Discard,
 }
 
 struct OutputPicture {
@@ -114,7 +116,7 @@ fn parse_sd(i: SdInput) -> SdResult {
 /// slices run ahead on the pool. Replayed in arrival order.
 enum Queued {
     /// `send_packet` of a packet with this pts / time base.
-    Packet(Option<i64>, TimeBase),
+    Packet(Option<i64>, TimeBase, bool),
     Event(Box<Event>, Option<Arc<SdTask>>),
 }
 
@@ -182,6 +184,7 @@ struct PictureInProgress {
     structure: PicStructure,
     /// Packet pts to stamp onto the finalized VideoFrame.
     pts: Option<i64>,
+    discard: bool,
     /// Packet time_base for rescaling downstream.
     time_base: TimeBase,
     /// §8.7 deblocking state from the *first* slice of the picture.
@@ -398,6 +401,7 @@ pub struct H264CodecDecoder {
     /// Packet-level pts passed on the most recent `send_packet`. We
     /// stamp the first frame produced from that packet with it.
     pending_pts: Option<i64>,
+    pending_discard: bool,
     /// §7.3.2.9 — in-flight data-partitioned slice (partition A held
     /// until its B/C payloads arrive).
     pending_dp: Option<PendingDpSlice>,
@@ -505,7 +509,7 @@ pub struct H264CodecDecoder {
     /// The first frame of a new shape, held back for one
     /// `receive_frame` call while the `Frame::StreamParams` event
     /// announcing its shape is returned in front of it.
-    held_frame: Option<VideoFrame>,
+    held_frame: Option<DisplayFrame>,
 }
 
 impl H264CodecDecoder {
@@ -525,6 +529,7 @@ impl H264CodecDecoder {
             ready: VecDeque::new(),
             recovery: Recovery::default(),
             pending_pts: None,
+            pending_discard: false,
             pending_dp: None,
             pending_time_base: TimeBase::new(1, 1),
             ref_store: RefPicStore::new(),
@@ -1084,8 +1089,8 @@ impl H264CodecDecoder {
             return;
         };
         for (sub, queue) in scp.subs.iter_mut().zip(scp.queues.iter_mut()) {
-            while let Ok(shaped) = sub.receive_shaped() {
-                queue.push_back(shaped);
+            while let Ok((frame, shape)) = sub.receive_shaped() {
+                queue.push_back((frame.into_video(), shape));
             }
         }
         while scp.queues.iter().all(|q| !q.is_empty()) {
@@ -1406,6 +1411,11 @@ impl H264CodecDecoder {
             // Consume the packet-level pts exactly once per access unit
             // — the first slice to open a picture gets it.
             let pts = self.pending_pts.take();
+            // Field pairs and separate colour planes are assembled later;
+            // a packet timestamp does not cover every constituent.
+            let discard = std::mem::take(&mut self.pending_discard)
+                && !header.field_pic_flag
+                && !self.scp_plane_mode;
             let time_base = self.pending_time_base;
 
             let deblock_enabled = header.disable_deblocking_filter_idc != 1;
@@ -1425,6 +1435,7 @@ impl H264CodecDecoder {
                 poc,
                 structure,
                 pts,
+                discard,
                 time_base,
                 deblock_enabled,
                 deblock_alpha_off,
@@ -2177,6 +2188,7 @@ impl H264CodecDecoder {
             poc,
             structure,
             pts,
+            discard,
             time_base,
             deblock_enabled,
             deblock_alpha_off,
@@ -2282,7 +2294,7 @@ impl H264CodecDecoder {
         // The output frame of a serially reconstructed frame picture,
         // converted now so the picture itself can move into the
         // reference store instead of being copied.
-        let mut early_vf = if ft_planes.is_none() && !first_header.field_pic_flag {
+        let early_vf = if ft_planes.is_none() && !first_header.field_pic_flag && !discard {
             Some(picture_to_video_frame(&mut pic, pts, sps.frame_crop_margins(), is_reference))
         } else {
             None
@@ -2443,8 +2455,7 @@ impl H264CodecDecoder {
                 sps.clone(),
                 pps.clone(),
                 mb_field_flags,
-                pts,
-                sps.frame_crop_margins(),
+                (!discard).then(|| (pts, sps.frame_crop_margins())),
             );
         }
 
@@ -2468,12 +2479,10 @@ impl H264CodecDecoder {
             return Ok(());
         }
 
-        let out = match (&ft_planes, early_vf.take()) {
-            (Some(planes), _) => OutPic::Pending(planes.clone()),
+        let out = match (ft_planes, early_vf) {
+            (Some(planes), _) => OutPic::Pending { planes, discard },
             (None, Some((vf, _, _))) => OutPic::Ready(vf),
-            (None, None) => {
-                OutPic::Ready(picture_to_video_frame(&mut pic, pts, sps.frame_crop_margins(), false).0)
-            }
+            (None, None) => OutPic::Discard,
         };
         let entry = OutputEntry {
             picture: OutputPicture {
@@ -3139,10 +3148,11 @@ impl Decoder for H264CodecDecoder {
             self.ft_ensure();
             if let Some(ft) = self.ft.as_mut() {
                 ft.queue
-                    .push_back(Queued::Packet(packet.pts, packet.time_base));
+                    .push_back(Queued::Packet(packet.pts, packet.time_base, packet.flags.discard));
             }
         } else {
             self.pending_pts = packet.pts;
+            self.pending_discard = packet.flags.discard;
             self.pending_time_base = packet.time_base;
         }
         let res = self.send_packet_nals(packet);
@@ -3151,8 +3161,15 @@ impl Decoder for H264CodecDecoder {
     }
 
     fn receive_frame(&mut self) -> Result<Frame> {
+        Ok(match self.receive_decoded()? {
+            DecodedFrame::Owned(frame) => frame,
+            DecodedFrame::Picture(pic) => Frame::Video(pic.to_video_frame()),
+        })
+    }
+
+    fn receive_decoded(&mut self) -> Result<DecodedFrame> {
         if let Some(vf) = self.held_frame.take() {
-            return Ok(Frame::Video(vf));
+            return Ok(vf.into_decoded());
         }
         let (vf, shape) = self.receive_shaped()?;
         // The description changes together with the first frame of a
@@ -3169,11 +3186,11 @@ impl Decoder for H264CodecDecoder {
             // held for the next call.
             self.params_generation = self.params_generation.wrapping_add(1);
             self.held_frame = Some(vf);
-            return Ok(Frame::StreamParams(Box::new(
+            return Ok(DecodedFrame::Owned(Frame::StreamParams(Box::new(
                 shape.to_params(&self.codec_id),
-            )));
+            ))));
         }
-        Ok(Frame::Video(vf))
+        Ok(vf.into_decoded())
     }
 
     fn output_params(&self) -> Option<CodecParameters> {
@@ -3229,23 +3246,30 @@ impl H264CodecDecoder {
     }
 
     /// The next output frame (§C.4 order) with its description.
-    fn receive_shaped(&mut self) -> Result<(VideoFrame, OutShape)> {
+    fn receive_shaped(&mut self) -> Result<(DisplayFrame, OutShape)> {
         loop {
             // §C.4 — bumped / already-released pictures come out first
             // in the order the bumping process produced them. A picture
             // still being reconstructed on the pool holds the queue
             // until it is done (waited for at end of stream).
             if let Some(front) = self.ready.front() {
-                if let OutPic::Pending(planes) = &front.frame {
+                if let OutPic::Pending { planes, .. } = &front.frame {
                     if planes.is_done().is_none() && !self.eof {
                         return Err(Error::NeedMore);
                     }
                 }
                 let out = self.ready.pop_front().expect("front exists");
                 let frame = match out.frame {
-                    OutPic::Ready(vf) => Some(vf),
-                    OutPic::Pending(planes) => {
-                        if planes.wait_done() { planes.take_output() } else { None }
+                    OutPic::Ready(vf) => Some(DisplayFrame::Packed(vf)),
+                    OutPic::Discard => continue,
+                    OutPic::Pending { planes, discard } => {
+                        if !planes.wait_done() {
+                            None
+                        } else if discard {
+                            continue;
+                        } else {
+                            planes.take_output()
+                        }
                     }
                 };
                 return frame.map(|vf| (vf, out.shape)).ok_or_else(|| Error::invalid(
@@ -3350,8 +3374,9 @@ impl H264CodecDecoder {
                 return;
             };
             match q {
-                Queued::Packet(pts, tb) => {
+                Queued::Packet(pts, tb, discard) => {
                     self.pending_pts = pts;
+                    self.pending_discard = discard;
                     self.pending_time_base = tb;
                 }
                 Queued::Event(ev, task) => {
@@ -3448,8 +3473,7 @@ impl H264CodecDecoder {
         sps: Sps,
         pps: crate::pps::Pps,
         mb_field_flags: Vec<bool>,
-        pts: Option<i64>,
-        crop: FrameCropMargins,
+        display: Option<(Option<i64>, FrameCropMargins)>,
     ) {
         let Some(ft) = self.ft.as_mut() else {
             planes.abort();
@@ -3514,8 +3538,11 @@ impl H264CodecDecoder {
                 ) {
                     drop(ftp);
                     drop(grid);
-                    let vf = picture_to_video_frame(&mut samples, pts, crop, false).0;
-                    planes.finish(Some(vf));
+                    if let Some((pts, crop)) = display {
+                        planes.finish(DisplayFrame::from_worker(samples, pts, crop));
+                    } else {
+                        planes.complete();
+                    }
                 } else {
                     planes.abort();
                 }
@@ -3621,6 +3648,7 @@ impl H264CodecDecoder {
         // frame is compared with (counter and answer already moved).
         self.held_frame = None;
         self.pending_pts = None;
+        self.pending_discard = false;
         self.ref_store = RefPicStore::new();
         self.dpb_entries.clear();
         self.poc_state = PocState::default();
@@ -3739,24 +3767,8 @@ fn picture_to_video_frame(
     keep_samples: bool,
 ) -> (VideoFrame, u32, u32) {
     let w = pic.width_in_samples as usize;
-    let h = pic.height_in_samples as usize;
     let cw = pic.chroma_width() as usize;
-
-    // §7.4.2.1.1 — the output is the cropping rectangle of the decoded
-    // picture. The margins are luma samples; the chroma margins follow
-    // from SubWidthC / SubHeightC (Table 6-1). `CropUnitX` /
-    // `CropUnitY` are multiples of the subsampling factors, so the
-    // divisions are exact. Margins are clamped so a malformed SPS can
-    // never index past the picture (the parser rejects such SPSs).
-    let left = (crop.left as usize).min(w);
-    let top = (crop.top as usize).min(h);
-    let out_w = w - left - (crop.right as usize).min(w - left);
-    let out_h = h - top - (crop.bottom as usize).min(h - top);
-    let (sub_w, sub_h) = match pic.chroma_array_type {
-        1 => (2, 2),
-        2 => (2, 1),
-        _ => (1, 1),
-    };
+    let ((left, top, out_w, out_h), (sub_w, sub_h)) = display_window(pic, crop);
 
     // Samples wider than 8-bit are stored as little-endian u16 (two
     // bytes per sample) — matches the `Yuv*P10Le` / `Yuv*P12Le` layouts
@@ -3850,6 +3862,125 @@ fn picture_to_video_frame(
     }
 
     (VideoFrame { pts, planes }, out_w as u32, out_h as u32)
+}
+
+/// Visible luma rectangle and chroma divisors for both output APIs.
+fn display_window(
+    pic: &Picture,
+    crop: FrameCropMargins,
+) -> ((usize, usize, usize, usize), (usize, usize)) {
+    let w = pic.width_in_samples as usize;
+    let h = pic.height_in_samples as usize;
+    let left = (crop.left as usize).min(w);
+    let top = (crop.top as usize).min(h);
+    let width = w - left - (crop.right as usize).min(w - left);
+    let height = h - top - (crop.bottom as usize).min(h - top);
+    // §7.4.2.1.1: CropUnitX/Y are multiples of the subsampling factors.
+    let sub = match pic.chroma_array_type {
+        1 => (2, 2),
+        2 => (2, 1),
+        _ => (1, 1),
+    };
+    ((left, top, width, height), sub)
+}
+
+pub(crate) enum DisplayFrame {
+    Packed(VideoFrame),
+    Native(Box<WidePicture>),
+}
+
+impl DisplayFrame {
+    fn from_worker(mut pic: Picture, pts: Option<i64>, crop: FrameCropMargins) -> Self {
+        // Worker reference bands are already published independently.
+        // Move only sample storage, not the picture's motion grids or lists.
+        if cfg!(target_endian = "little")
+            && pic.bit_depth_luma > 8
+            && (pic.chroma_array_type == 0 || pic.bit_depth_chroma > 8)
+        {
+            let ((x, y, w, h), (sx, sy)) = display_window(&pic, crop);
+            let count = if pic.chroma_array_type == 0 { 1 } else { 3 };
+            let strides = [pic.width_in_samples as usize, pic.chroma_width() as usize];
+            if w >= sx && h >= sy {
+                let mut planes = Vec::with_capacity(count);
+                for (i, buf) in [&mut pic.luma, &mut pic.cb, &mut pic.cr].into_iter().take(count).enumerate() {
+                    let chroma = i != 0;
+                    let (sw, sh) = if chroma { (sx, sy) } else { (1, 1) };
+                    let stride = strides[usize::from(chroma)];
+                    let depth = if chroma { pic.bit_depth_chroma } else { pic.bit_depth_luma };
+                    let Samples::U16(mut data) = std::mem::take(buf) else {
+                        unreachable!("wide component has 16-bit storage")
+                    };
+                    let max = ((1u32 << depth) - 1) as u16;
+                    for sample in &mut data {
+                        *sample = (*sample).min(max);
+                    }
+                    planes.push(WidePlane {
+                        data,
+                        stride,
+                        start: y / sh * stride + x / sw,
+                        width: w / sw,
+                        rows: h / sh,
+                    });
+                }
+                return Self::Native(Box::new(WidePicture { planes, pts }));
+            }
+        }
+        Self::Packed(picture_to_video_frame(&mut pic, pts, crop, false).0)
+    }
+
+    fn into_decoded(self) -> DecodedFrame {
+        match self {
+            Self::Packed(frame) => DecodedFrame::Owned(Frame::Video(frame)),
+            Self::Native(pic) => DecodedFrame::Picture(pic),
+        }
+    }
+
+    fn into_video(self) -> VideoFrame {
+        match self {
+            Self::Packed(frame) => frame,
+            Self::Native(pic) => pic.to_video_frame(),
+        }
+    }
+}
+
+struct WidePlane {
+    data: Vec<u16>,
+    stride: usize,
+    start: usize,
+    width: usize,
+    rows: usize,
+}
+
+pub(crate) struct WidePicture {
+    planes: Vec<WidePlane>,
+    pts: Option<i64>,
+}
+
+impl VideoPicture for WidePicture {
+    fn pts(&self) -> Option<i64> {
+        self.pts
+    }
+
+    fn plane_count(&self) -> usize {
+        self.planes.len()
+    }
+
+    fn rows(&self, plane: usize) -> usize {
+        self.planes.get(plane).map_or(0, |p| p.rows)
+    }
+
+    fn row(&self, plane: usize, row: usize) -> Option<&[u8]> {
+        let p = self.planes.get(plane)?;
+        if row >= p.rows {
+            return None;
+        }
+        let start = p.start + row * p.stride;
+        Some(bytemuck::cast_slice(p.data.get(start..start + p.width)?))
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.planes.iter().map(|p| p.data.capacity() * 2).sum()
+    }
 }
 
 
@@ -4532,6 +4663,7 @@ mod tests {
             },
             structure: PicStructure::Frame,
             pts: None,
+            discard: false,
             time_base: TimeBase::new(1, 1),
             deblock_enabled: false,
             deblock_alpha_off: 0,
@@ -5251,6 +5383,37 @@ mod tests {
         for (i, last) in [23, 61, 101].into_iter().enumerate() {
             assert_eq!(output.planes[i].data.last(), Some(&last));
             assert_eq!(output.planes[i].data, reference.planes[i].data);
+        }
+    }
+
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn worker_picture_keeps_cropped_wide_rows_and_clipping() {
+        for depth in [10, 12, 14] {
+            for chroma in 0..=3 {
+                let mut pic = Picture::new(32, 32, chroma, depth, depth);
+                pic.luma.fill_with(|i| (i * 29) as i32);
+                pic.cb.fill_with(|i| (i * 37) as i32);
+                pic.cr.fill_with(|i| (i * 41) as i32);
+                let crop = FrameCropMargins { left: 2, top: 4, right: 4, bottom: 6 };
+                let (expected, _, _) = picture_to_video_frame(&mut pic, Some(17), crop, true);
+                let Samples::U16(words) = &pic.luma else { panic!() };
+                let first = words[4 * 32 + 2..].as_ptr().cast::<u8>();
+                let DisplayFrame::Native(view) = DisplayFrame::from_worker(pic, Some(17), crop) else {
+                    panic!("expected wide output")
+                };
+                assert_eq!(view.row(0, 0).unwrap().as_ptr(), first);
+                assert_eq!(view.pts(), Some(17));
+                assert_eq!(view.plane_count(), expected.planes.len());
+                assert!(view.row(expected.planes.len(), 0).is_none());
+                for (p, plane) in expected.planes.iter().enumerate() {
+                    assert_eq!(view.rows(p), plane.data.len() / plane.stride);
+                    assert!(view.row(p, view.rows(p)).is_none());
+                    for (y, bytes) in plane.data.chunks_exact(plane.stride).enumerate() {
+                        assert_eq!(view.row(p, y), Some(bytes));
+                    }
+                }
+            }
         }
     }
 

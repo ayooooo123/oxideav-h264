@@ -91,6 +91,33 @@ fn assert_thread_invariant_bytes(name: &str, bytes: &[u8], budgets: &[usize]) {
     }
 }
 
+#[test]
+fn preroll_reference_survives_reordering_and_reset() {
+    let bytes = include_bytes!("fixtures/x264_testsrc_128x96_25f.h264");
+    let full = decode_all(bytes, 1);
+    assert_eq!(full.len(), 25);
+    for threads in [1, 4] {
+        let mut dec = H264CodecDecoder::new(CodecId::new("h264"));
+        dec.set_execution_context(&ExecutionContext::with_threads(threads));
+        for discard in [true, false] {
+            let mut packet = Packet::new(0, TimeBase::new(1, 25), bytes.to_vec()).with_pts(0);
+            packet.flags.discard = discard;
+            dec.send_packet(&packet).unwrap();
+            dec.flush().unwrap();
+            let mut frames = Vec::new();
+            drain(&mut dec, &mut frames);
+            assert_eq!(dec.decode_error_count(), 0);
+            assert_same(
+                "preroll",
+                "following P and B frames",
+                &full[usize::from(discard)..],
+                &frames,
+            );
+            dec.reset().unwrap();
+        }
+    }
+}
+
 /// A budget change and a `reset` in the middle of a stream leave the
 /// decoder producing exactly the frames a fresh decoder produces.
 #[test]
