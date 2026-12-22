@@ -142,6 +142,103 @@ mod tests {
         }
     }
 
+    #[test]
+    fn crossed_half_samples_round_before_averaging_at_high_depth() {
+        for depth in [10, 12, 14] {
+            let max = (1 << depth) - 1;
+            let src = make_plane(15, 21, |x, y| {
+                if (x + 3 * y) % 5 < 2 {
+                    max
+                } else {
+                    (x * 151 + y * 991) & max
+                }
+            });
+            for xf in [1, 3] {
+                for yf in [1, 3] {
+                    let mut expected = [-1; 16 * 11];
+                    let mut got = expected;
+                    scalar::interpolate_luma(
+                        &src,
+                        15,
+                        13,
+                        21,
+                        2,
+                        2,
+                        xf,
+                        yf,
+                        8,
+                        16,
+                        depth,
+                        &mut expected,
+                        11,
+                    )
+                    .unwrap();
+                    chunked::interpolate_luma(
+                        &src, 15, 13, 21, 2, 2, xf, yf, 8, 16, depth, &mut got, 11,
+                    )
+                    .unwrap();
+                    assert_eq!(got, expected, "depth={depth} xf={xf} yf={yf}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn diagonal_rounding_clips_to_the_declared_sample_depth() {
+        for depth in [8, 10, 12, 14, 15, 16] {
+            let max = (1 << depth) - 1;
+            let src = make_plane(32, 27, |x, y| {
+                if ((x * 7) ^ (y + x / 2)) % 11 < 5 {
+                    max
+                } else {
+                    0
+                }
+            });
+            for (x, y) in [(4, 5), (-1, 15)] {
+                for (xf, yf) in [(2, 2), (2, 3), (1, 2), (0, 1), (3, 0)] {
+                    let mut expected = [0; 16 * 16];
+                    let mut actual = expected;
+                    scalar::interpolate_luma(
+                        &src,
+                        32,
+                        32,
+                        27,
+                        x,
+                        y,
+                        xf,
+                        yf,
+                        16,
+                        16,
+                        depth,
+                        &mut expected,
+                        16,
+                    )
+                    .unwrap();
+                    chunked::interpolate_luma(
+                        &src,
+                        32,
+                        32,
+                        27,
+                        x,
+                        y,
+                        xf,
+                        yf,
+                        16,
+                        16,
+                        depth,
+                        &mut actual,
+                        16,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        actual, expected,
+                        "{depth} bits, ({x}, {y}), phase {xf},{yf}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Edge replication path — request samples past the right/bottom edge.
     #[test]
     fn luma_chunked_matches_scalar_edges() {
@@ -160,6 +257,40 @@ mod tests {
                     )
                     .unwrap();
                     assert_eq!(s, c, "luma edge ({int_x},{int_y}) xf={x_frac} yf={y_frac}");
+                }
+            }
+        }
+    }
+
+    /// Interior fast-path boundary: the block fits inside the visible plane,
+    /// but its 6-tap footprint can leave the visible area and needs edge
+    /// clamping. Padding must never leak into the result.
+    #[test]
+    fn luma_chunked_interior_guard_clamps_padded_plane() {
+        let src = make_plane(20, 20, |x, y| {
+            if x < 16 && y < 16 {
+                (x * 5 + y * 11) & 0xff
+            } else {
+                999
+            }
+        });
+        for &(int_x, int_y) in &[(6i32, 6i32), (0, 0), (0, 1), (1, 0), (1, 1)] {
+            for x_frac in 0..=3u8 {
+                for y_frac in 0..=3u8 {
+                    let mut s = vec![0i32; 8 * 8];
+                    let mut c = vec![0i32; 8 * 8];
+                    scalar::interpolate_luma(
+                        &src, 20, 16, 16, int_x, int_y, x_frac, y_frac, 8, 8, 8, &mut s, 8,
+                    )
+                    .unwrap();
+                    chunked::interpolate_luma(
+                        &src, 20, 16, 16, int_x, int_y, x_frac, y_frac, 8, 8, 8, &mut c, 8,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        s, c,
+                        "luma padded ({int_x},{int_y}) xf={x_frac} yf={y_frac}"
+                    );
                 }
             }
         }

@@ -194,18 +194,41 @@ mod v4 {
         #[inline(always)]
         pub fn tap6(s0: Self, s1: Self, s2: Self, s3: Self, s4: Self, s5: Self) -> Self {
             Self(core::array::from_fn(|k| {
-                (s0.0[k] + s5.0[k]) - 5 * (s1.0[k] + s4.0[k]) + 20 * (s2.0[k] + s3.0[k])
+                let inner = 4 * (s2.0[k] + s3.0[k]) - (s1.0[k] + s4.0[k]);
+                (s0.0[k] + s5.0[k]) + 5 * inner
             }))
         }
 
         #[inline(always)]
+        fn round_clip<const SHIFT: u32>(self, max_v: i32) -> Self {
+            let rounded = self.0.map(|v| (v + (1 << (SHIFT - 1))) >> SHIFT);
+            // SSE2 lacks signed 32-bit min/max. Saturating to i16 first
+            // preserves every value in the final range up to 15 bits.
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            if (0..=i16::MAX as i32).contains(&max_v) {
+                use core::arch::x86_64::*;
+                // SAFETY: SSE2 is enabled and both arrays hold 16 bytes.
+                unsafe {
+                    let v = _mm_loadu_si128(rounded.as_ptr().cast());
+                    let zero = _mm_setzero_si128();
+                    let pos = _mm_max_epi16(_mm_packs_epi32(v, v), zero);
+                    let clipped = _mm_min_epi16(pos, _mm_set1_epi16(max_v as i16));
+                    let mut out = [0; 4];
+                    _mm_storeu_si128(out.as_mut_ptr().cast(), _mm_unpacklo_epi16(clipped, zero));
+                    return Self(out);
+                }
+            }
+            Self(rounded.map(|v| super::clip1(v, max_v)))
+        }
+
+        #[inline(always)]
         pub fn shr5_clip(self, max_v: i32) -> Self {
-            Self(self.0.map(|v| super::clip1((v + 16) >> 5, max_v)))
+            self.round_clip::<5>(max_v)
         }
 
         #[inline(always)]
         pub fn shr10_clip(self, max_v: i32) -> Self {
-            Self(self.0.map(|v| super::clip1((v + 512) >> 10, max_v)))
+            self.round_clip::<10>(max_v)
         }
 
         #[inline(always)]
@@ -524,7 +547,39 @@ pub fn interpolate_luma(
         return Ok(());
     }
 
-    // 4. All remaining positions need the horizontal 6-tap strip (no zero-init overhead).
+    // e/g/p/r average two independent half samples. If the entire
+    // footprint is inside the source, neither needs an intermediate strip.
+    if x_frac != 2 && y_frac != 2 && int_x >= 2 && int_y >= 2 {
+        let x0 = int_x as usize - 2;
+        let y0 = int_y as usize - 2;
+        if x0 + wu + 5 <= src_width
+            && y0 + hu + 5 <= src_height
+            && src_stride >= src_width
+            && (y0 + hu + 5)
+                .checked_mul(src_stride)
+                .is_some_and(|end| end <= src.len())
+        {
+            let h_off = (2 + usize::from(y_frac == 3)) * src_stride;
+            let v_off = 2 + usize::from(x_frac == 3);
+            for yl in 0..hu {
+                let top = &src[(y0 + yl) * src_stride + x0..];
+                let row = &mut dst[yl * dst_stride..][..wu];
+                for x in (0..wu).step_by(4) {
+                    // SAFETY: the rectangle includes five extra rows
+                    // and columns. The block width is a multiple of four.
+                    unsafe {
+                        let p = top.as_ptr().add(x);
+                        let h = h_tap6_ptr(p.add(h_off)).shr5_clip(max_v);
+                        let v = v_tap6_strided(p.add(v_off), src_stride).shr5_clip(max_v);
+                        h.avg(v).store(row.as_mut_ptr().add(x));
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    // Diagonal half samples and clamped edges still need the strip.
     let mut h_strip = [[MaybeUninit::<i32>::uninit(); MAX_W]; MAX_H];
     build_h_strip(
         src,

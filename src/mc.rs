@@ -452,6 +452,39 @@ pub(crate) fn chroma(
     let ws = w + 1;
     let mut win = [0i32; 17 * 17];
     gather(src, int_x, int_y, ws, h + 1, &mut win, ws);
+    // Each pair of output rows shares its middle horizontal sum. Keep
+    // that row unrounded: eq. 8-270 rounds only the final six-bit shift.
+    #[inline(always)]
+    fn rows<const W: usize>(
+        win: &[i32],
+        h: usize,
+        xf: i32,
+        yf: i32,
+        dst: &mut [i32],
+        stride: usize,
+    ) {
+        let horizontal = |r: usize| -> [i32; W] {
+            let row = &win[r * (W + 1)..][..W + 1];
+            std::array::from_fn(|x| (row[x] << 3) + xf * (row[x + 1] - row[x]))
+        };
+        let mut above = horizontal(0);
+        for y in 0..h {
+            let below = horizontal(y + 1);
+            let out = &mut dst[y * stride..][..W];
+            for x in 0..W {
+                out[x] = ((above[x] << 3) + yf * (below[x] - above[x]) + 32) >> 6;
+            }
+            above = below;
+        }
+    }
+    let (xf, yf) = (i32::from(x_frac), i32::from(y_frac));
+    match w {
+        2 => return rows::<2>(&win, h, xf, yf, dst, dst_stride),
+        4 => return rows::<4>(&win, h, xf, yf, dst, dst_stride),
+        8 => return rows::<8>(&win, h, xf, yf, dst, dst_stride),
+        16 => return rows::<16>(&win, h, xf, yf, dst, dst_stride),
+        _ => {}
+    }
     // The NEON / WASM SIMD kernel on the gathered window (the block at
     // its origin, the right and bottom neighbours inside).
     if crate::simd::chunked::interpolate_chroma(
@@ -473,8 +506,6 @@ pub(crate) fn chroma(
     {
         return;
     }
-    let xf = x_frac as i32;
-    let yf = y_frac as i32;
     let c00 = (8 - xf) * (8 - yf);
     let c10 = xf * (8 - yf);
     let c01 = (8 - xf) * yf;
@@ -501,6 +532,48 @@ mod tests {
                 ((s >> 16) & 0xFF) as i32
             })
             .collect()
+    }
+
+    #[test]
+    fn chroma_rounds_once_across_wide_samples_and_padded_rows() {
+        let (width, stride, height) = (23, 27, 19);
+        for depth in [10, 12, 14, 16] {
+            let max = (1 << depth) - 1;
+            let input: Vec<i32> = (0..stride * height)
+                .map(|n| match n % 4 {
+                    0 => 0,
+                    1 => max,
+                    _ => (n as i32 * 701) & max,
+                })
+                .collect();
+            let stored = Samples::from_i32(&input, depth);
+            let src = PlaneSrc::Flat {
+                data: stored.as_ref(),
+                stride,
+                width,
+                height,
+            };
+            for (w, h) in [(2, 4), (4, 2), (8, 8), (16, 16), (5, 7)] {
+                for (x, y) in [(2, 1), (-2, -1), (21, 17)] {
+                    for xf in 0..8 {
+                        for yf in 0..8 {
+                            let mut got = [-1; 19 * 16];
+                            let mut want = got;
+                            chroma(&src, x, y, xf, yf, w, h, &mut got, 19);
+                            crate::simd::scalar::interpolate_chroma(
+                                &input, stride, width, height, x, y, xf, yf, w as u32, h as u32,
+                                depth, &mut want, 19,
+                            )
+                            .unwrap();
+                            assert_eq!(
+                                got, want,
+                                "{depth}-bit {w}x{h} at {x},{y}, phase {xf},{yf}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The window kernels equal the reference per-sample clamped
