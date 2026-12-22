@@ -1023,6 +1023,24 @@ pub(crate) fn filter_lines_luma<const N: usize>(
     beta: i32,
     max: i32,
 ) {
+    // Internal edges never need the strong filter. Preserve bS=0 lanes
+    // and use the general path when any segment can update p2 or q2.
+    if bs.iter().all(|&b| b < 4) {
+        filter_luma_lanes::<N, false>(e, bs, tc0, alpha, beta, max);
+    } else {
+        filter_luma_lanes::<N, true>(e, bs, tc0, alpha, beta, max);
+    }
+}
+
+#[inline]
+fn filter_luma_lanes<const N: usize, const ALLOW_STRONG: bool>(
+    e: &mut EdgeLines<N>,
+    bs: &[i32; N],
+    tc0: &[i32; N],
+    alpha: i32,
+    beta: i32,
+    max: i32,
+) {
     let strong_near = (alpha >> 2) + 2;
     for k in 0..N {
         let (p0, p1, p2, p3) = (e.p[0][k], e.p[1][k], e.p[2][k], e.p[3][k]);
@@ -1054,15 +1072,16 @@ pub(crate) fn filter_lines_luma<const N: usize>(
             q1
         };
         // §8.7.2.4 (bS = 4): eqs. 8-476..8-489.
+        let strong = ALLOW_STRONG && b >= 4;
         let near = (p0 - q0).abs() < strong_near;
-        let sp = ap & near;
-        let sq = aq & near;
+        let sp = on & strong & ap & near;
+        let sq = on & strong & aq & near;
         let s_p0 = if sp {
             (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3
         } else {
             (2 * p1 + p0 + q1 + 2) >> 2
         };
-        let s_p1 = if sp { (p2 + p1 + p0 + q0 + 2) >> 2 } else { p1 };
+        let s_p1 = (p2 + p1 + p0 + q0 + 2) >> 2;
         let s_p2 = if sp {
             (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3
         } else {
@@ -1073,28 +1092,28 @@ pub(crate) fn filter_lines_luma<const N: usize>(
         } else {
             (2 * q1 + q0 + p1 + 2) >> 2
         };
-        let s_q1 = if sq { (p0 + q0 + q1 + q2 + 2) >> 2 } else { q1 };
+        let s_q1 = (p0 + q0 + q1 + q2 + 2) >> 2;
         let s_q2 = if sq {
             (2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3
         } else {
             q2
         };
-        let strong = b >= 4;
-        let pick = |orig: i32, normal: i32, strong_v: i32| {
-            if !on {
-                orig
-            } else if strong {
+        let weak = on & !strong;
+        let pick = |orig, normal, strong_v, apply| {
+            if apply {
                 strong_v
-            } else {
+            } else if weak {
                 normal
+            } else {
+                orig
             }
         };
-        e.p[0][k] = pick(p0, n_p0, s_p0);
-        e.p[1][k] = pick(p1, n_p1, s_p1);
-        e.p[2][k] = pick(p2, p2, s_p2);
-        e.q[0][k] = pick(q0, n_q0, s_q0);
-        e.q[1][k] = pick(q1, n_q1, s_q1);
-        e.q[2][k] = pick(q2, q2, s_q2);
+        e.p[0][k] = pick(p0, n_p0, s_p0, on & strong);
+        e.p[1][k] = pick(p1, n_p1, s_p1, sp);
+        e.p[2][k] = s_p2;
+        e.q[0][k] = pick(q0, n_q0, s_q0, on & strong);
+        e.q[1][k] = pick(q1, n_q1, s_q1, sq);
+        e.q[2][k] = s_q2;
     }
 }
 
@@ -1249,7 +1268,7 @@ mod tests {
             let max = (1i32 << bit_depth) - 1;
             for qp_avg in [10, 20, 28, 36, 44, 51] {
                 for chroma in [false, true] {
-                    for _ in 0..40 {
+                    for case in 0..60 {
                         let mut e = EdgeLines::<EDGE_LINES>::new();
                         let mut bs = [0i32; EDGE_LINES];
                         let mut tc0 = [0i32; EDGE_LINES];
@@ -1261,7 +1280,11 @@ mod tests {
                             continue;
                         };
                         for k in 0..EDGE_LINES {
-                            bs[k] = rnd(4);
+                            bs[k] = match case {
+                                0..40 => rnd(4),
+                                40..50 => rnd(3),
+                                _ => 4,
+                            };
                             tc0[k] = tc0_from(bs[k] as u8, index_a, bit_depth);
                             for i in 0..8 {
                                 lines[k][i] = (base + rnd(2 * spread) - spread).clamp(0, max);
