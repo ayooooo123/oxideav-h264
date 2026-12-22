@@ -46,7 +46,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use oxideav_core::Decoder;
+use oxideav_core::{DecodedFrame, Decoder, VideoPicture};
 #[cfg(test)]
 use oxideav_core::PixelFormat;
 use oxideav_core::{
@@ -505,7 +505,7 @@ pub struct H264CodecDecoder {
     /// The first frame of a new shape, held back for one
     /// `receive_frame` call while the `Frame::StreamParams` event
     /// announcing its shape is returned in front of it.
-    held_frame: Option<VideoFrame>,
+    held_frame: Option<DisplayFrame>,
 }
 
 impl H264CodecDecoder {
@@ -1084,8 +1084,8 @@ impl H264CodecDecoder {
             return;
         };
         for (sub, queue) in scp.subs.iter_mut().zip(scp.queues.iter_mut()) {
-            while let Ok(shaped) = sub.receive_shaped() {
-                queue.push_back(shaped);
+            while let Ok((frame, shape)) = sub.receive_shaped() {
+                queue.push_back((frame.into_video(), shape));
             }
         }
         while scp.queues.iter().all(|q| !q.is_empty()) {
@@ -1899,12 +1899,9 @@ impl H264CodecDecoder {
             && !defer_motion
             && let (Some(&key), Some(ft)) = (list1.first(), self.ft.as_ref())
             && let Some(planes) = ft.slots.get(&key)
-            && let Some(m) = planes.wait_motion()
-            && let Some(shell) = self.ref_store.get_by_key(key)
+            && let Some(pic) = planes.wait_motion()
         {
-            let mut p = shell.clone();
-            p.set_motion(&m);
-            self.ref_store.insert(key, p);
+            self.ref_store.insert_shared(key, pic);
         }
         let provider = BorrowedRefProvider {
             store: &self.ref_store,
@@ -2244,6 +2241,7 @@ impl H264CodecDecoder {
             None => None,
         };
         let ft_planes = ft_job.as_ref().map(|j| j.3.clone());
+        let mut motion_shell = None;
 
         // SPS and PPS were snapshotted at the first slice's header-parse
         // time (via [`Event::Slice`]). Using the driver's current
@@ -2362,10 +2360,13 @@ impl H264CodecDecoder {
             } else {
                 pic.clone()
             };
-            self.ref_store.insert(current_entry.dpb_key, stored);
             if let (Some(planes), Some(ft)) = (&ft_planes, self.ft.as_mut()) {
+                // Samples moved to the worker above. Snapshot metadata
+                // only after MMCO 5 has reset picture identity.
+                motion_shell = Some(stored.clone());
                 ft.slots.insert(current_entry.dpb_key, planes.clone());
             }
+            self.ref_store.insert(current_entry.dpb_key, stored);
             // MMCO 5 has already renumbered the stored picture to zero.
             self.previous_reference = Some(current_entry.frame_num);
             self.dpb_entries.push(current_entry);
@@ -2436,6 +2437,7 @@ impl H264CodecDecoder {
         if let Some((ftp, samples, grid, planes)) = ft_job {
             self.ft_spawn(
                 planes,
+                motion_shell,
                 ftp,
                 samples,
                 grid,
@@ -3151,8 +3153,15 @@ impl Decoder for H264CodecDecoder {
     }
 
     fn receive_frame(&mut self) -> Result<Frame> {
+        Ok(match self.receive_decoded()? {
+            DecodedFrame::Owned(frame) => frame,
+            DecodedFrame::Picture(pic) => Frame::Video(pic.to_video_frame()),
+        })
+    }
+
+    fn receive_decoded(&mut self) -> Result<DecodedFrame> {
         if let Some(vf) = self.held_frame.take() {
-            return Ok(Frame::Video(vf));
+            return Ok(vf.into_decoded());
         }
         let (vf, shape) = self.receive_shaped()?;
         // The description changes together with the first frame of a
@@ -3169,11 +3178,11 @@ impl Decoder for H264CodecDecoder {
             // held for the next call.
             self.params_generation = self.params_generation.wrapping_add(1);
             self.held_frame = Some(vf);
-            return Ok(Frame::StreamParams(Box::new(
+            return Ok(DecodedFrame::Owned(Frame::StreamParams(Box::new(
                 shape.to_params(&self.codec_id),
-            )));
+            ))));
         }
-        Ok(Frame::Video(vf))
+        Ok(vf.into_decoded())
     }
 
     fn output_params(&self) -> Option<CodecParameters> {
@@ -3229,7 +3238,7 @@ impl H264CodecDecoder {
     }
 
     /// The next output frame (§C.4 order) with its description.
-    fn receive_shaped(&mut self) -> Result<(VideoFrame, OutShape)> {
+    fn receive_shaped(&mut self) -> Result<(DisplayFrame, OutShape)> {
         loop {
             // §C.4 — bumped / already-released pictures come out first
             // in the order the bumping process produced them. A picture
@@ -3243,7 +3252,7 @@ impl H264CodecDecoder {
                 }
                 let out = self.ready.pop_front().expect("front exists");
                 let frame = match out.frame {
-                    OutPic::Ready(vf) => Some(vf),
+                    OutPic::Ready(vf) => Some(DisplayFrame::Packed(vf)),
                     OutPic::Pending(planes) => {
                         if planes.wait_done() { planes.take_output() } else { None }
                     }
@@ -3392,10 +3401,8 @@ impl H264CodecDecoder {
             let Some(shell) = self.ref_store.get_by_key(key) else {
                 continue;
             };
-            let mut full = shell.clone();
-            if let Some(m) = planes.wait_motion() {
-                full.set_motion(&m);
-            }
+            let motion = planes.wait_motion();
+            let mut full = motion.as_deref().unwrap_or(shell).clone();
             let (luma, cb, cr) = planes.assemble();
             let n_l = (full.width_in_samples * full.height_in_samples) as usize;
             let n_c = (full.chroma_width() * full.chroma_height()) as usize;
@@ -3441,6 +3448,7 @@ impl H264CodecDecoder {
     fn ft_spawn(
         &mut self,
         planes: Arc<SharedPlanes>,
+        motion_shell: Option<Picture>,
         ftp: FtPicture,
         mut samples: Picture,
         mut grid: MbGrid,
@@ -3495,8 +3503,9 @@ impl H264CodecDecoder {
                 // Only reference pictures enter ft.slots. Disposable pictures
                 // need their final output, but no motion snapshot or band copies.
                 let publish = (planes.bands() != 0).then_some(planes.as_ref());
-                if let Some(reference) = publish {
-                    reference.set_motion(crate::picture::MotionGrids::from_grid(&grid));
+                if let Some(mut pic) = motion_shell {
+                    snapshot_grid_into_picture(&mut pic, &grid);
+                    planes.set_motion(pic);
                 }
                 let db = deblock.map(|(alpha_off, beta_off)| crate::frame_thread::FtDeblock {
                     alpha_off,
@@ -3514,8 +3523,7 @@ impl H264CodecDecoder {
                 ) {
                     drop(ftp);
                     drop(grid);
-                    let vf = picture_to_video_frame(&mut samples, pts, crop, false).0;
-                    planes.finish(Some(vf));
+                    planes.finish(DisplayFrame::from_worker(samples, pts, crop));
                 } else {
                     planes.abort();
                 }
@@ -3646,14 +3654,17 @@ impl H264CodecDecoder {
 /// subsequent B slices can consult the colocated block for temporal
 /// direct mode.
 ///
-/// The `Picture`'s sample buffer already contains the decoded samples;
-/// this only populates the optional mv / refIdx / intra grids. Called
-/// by `finalize_in_progress_picture` whether the picture is a
-/// reference or not — non-reference pictures never feed a later B
-/// slice, but the per-picture cost of the copy is tiny and it keeps
-/// the code path uniform.
+/// Move the freshly collected vectors into the reference without copying
+/// them. A worker's reference contains metadata, not its sample planes.
 fn snapshot_grid_into_picture(pic: &mut Picture, grid: &MbGrid) {
-    pic.set_motion(&crate::picture::MotionGrids::from_grid(grid));
+    let m = crate::picture::MotionGrids::from_grid(grid);
+    pic.mb_width_in_picture = m.mb_width_in_picture;
+    pic.mv_l0_grid = m.mv_l0_grid;
+    pic.mv_l1_grid = m.mv_l1_grid;
+    pic.ref_idx_l0_grid = m.ref_idx_l0_grid;
+    pic.ref_idx_l1_grid = m.ref_idx_l1_grid;
+    pic.is_intra_grid = m.is_intra_grid;
+    pic.mb_field_flags = m.mb_field_flags;
 }
 
 /// §C.4.4 / §8.4.2 — re-interleave a complementary pair of half-height
@@ -3739,24 +3750,8 @@ fn picture_to_video_frame(
     keep_samples: bool,
 ) -> (VideoFrame, u32, u32) {
     let w = pic.width_in_samples as usize;
-    let h = pic.height_in_samples as usize;
     let cw = pic.chroma_width() as usize;
-
-    // §7.4.2.1.1 — the output is the cropping rectangle of the decoded
-    // picture. The margins are luma samples; the chroma margins follow
-    // from SubWidthC / SubHeightC (Table 6-1). `CropUnitX` /
-    // `CropUnitY` are multiples of the subsampling factors, so the
-    // divisions are exact. Margins are clamped so a malformed SPS can
-    // never index past the picture (the parser rejects such SPSs).
-    let left = (crop.left as usize).min(w);
-    let top = (crop.top as usize).min(h);
-    let out_w = w - left - (crop.right as usize).min(w - left);
-    let out_h = h - top - (crop.bottom as usize).min(h - top);
-    let (sub_w, sub_h) = match pic.chroma_array_type {
-        1 => (2, 2),
-        2 => (2, 1),
-        _ => (1, 1),
-    };
+    let ((left, top, out_w, out_h), (sub_w, sub_h)) = display_window(pic, crop);
 
     // Samples wider than 8-bit are stored as little-endian u16 (two
     // bytes per sample) — matches the `Yuv*P10Le` / `Yuv*P12Le` layouts
@@ -3850,6 +3845,125 @@ fn picture_to_video_frame(
     }
 
     (VideoFrame { pts, planes }, out_w as u32, out_h as u32)
+}
+
+/// Visible luma rectangle and chroma divisors for both output APIs.
+fn display_window(
+    pic: &Picture,
+    crop: FrameCropMargins,
+) -> ((usize, usize, usize, usize), (usize, usize)) {
+    let w = pic.width_in_samples as usize;
+    let h = pic.height_in_samples as usize;
+    let left = (crop.left as usize).min(w);
+    let top = (crop.top as usize).min(h);
+    let width = w - left - (crop.right as usize).min(w - left);
+    let height = h - top - (crop.bottom as usize).min(h - top);
+    // §7.4.2.1.1: CropUnitX/Y are multiples of the subsampling factors.
+    let sub = match pic.chroma_array_type {
+        1 => (2, 2),
+        2 => (2, 1),
+        _ => (1, 1),
+    };
+    ((left, top, width, height), sub)
+}
+
+pub(crate) enum DisplayFrame {
+    Packed(VideoFrame),
+    Native(Box<WidePicture>),
+}
+
+impl DisplayFrame {
+    fn from_worker(mut pic: Picture, pts: Option<i64>, crop: FrameCropMargins) -> Self {
+        // Worker reference bands are already published independently.
+        // Move only sample storage, not the picture's motion grids or lists.
+        if cfg!(target_endian = "little")
+            && pic.bit_depth_luma > 8
+            && (pic.chroma_array_type == 0 || pic.bit_depth_chroma > 8)
+        {
+            let ((x, y, w, h), (sx, sy)) = display_window(&pic, crop);
+            let count = if pic.chroma_array_type == 0 { 1 } else { 3 };
+            let strides = [pic.width_in_samples as usize, pic.chroma_width() as usize];
+            if w >= sx && h >= sy {
+                let mut planes = Vec::with_capacity(count);
+                for (i, buf) in [&mut pic.luma, &mut pic.cb, &mut pic.cr].into_iter().take(count).enumerate() {
+                    let chroma = i != 0;
+                    let (sw, sh) = if chroma { (sx, sy) } else { (1, 1) };
+                    let stride = strides[usize::from(chroma)];
+                    let depth = if chroma { pic.bit_depth_chroma } else { pic.bit_depth_luma };
+                    let Samples::U16(mut data) = std::mem::take(buf) else {
+                        unreachable!("wide component has 16-bit storage")
+                    };
+                    let max = ((1u32 << depth) - 1) as u16;
+                    for sample in &mut data {
+                        *sample = (*sample).min(max);
+                    }
+                    planes.push(WidePlane {
+                        data,
+                        stride,
+                        start: y / sh * stride + x / sw,
+                        width: w / sw,
+                        rows: h / sh,
+                    });
+                }
+                return Self::Native(Box::new(WidePicture { planes, pts }));
+            }
+        }
+        Self::Packed(picture_to_video_frame(&mut pic, pts, crop, false).0)
+    }
+
+    fn into_decoded(self) -> DecodedFrame {
+        match self {
+            Self::Packed(frame) => DecodedFrame::Owned(Frame::Video(frame)),
+            Self::Native(pic) => DecodedFrame::Picture(pic),
+        }
+    }
+
+    fn into_video(self) -> VideoFrame {
+        match self {
+            Self::Packed(frame) => frame,
+            Self::Native(pic) => pic.to_video_frame(),
+        }
+    }
+}
+
+struct WidePlane {
+    data: Vec<u16>,
+    stride: usize,
+    start: usize,
+    width: usize,
+    rows: usize,
+}
+
+pub(crate) struct WidePicture {
+    planes: Vec<WidePlane>,
+    pts: Option<i64>,
+}
+
+impl VideoPicture for WidePicture {
+    fn pts(&self) -> Option<i64> {
+        self.pts
+    }
+
+    fn plane_count(&self) -> usize {
+        self.planes.len()
+    }
+
+    fn rows(&self, plane: usize) -> usize {
+        self.planes.get(plane).map_or(0, |p| p.rows)
+    }
+
+    fn row(&self, plane: usize, row: usize) -> Option<&[u8]> {
+        let p = self.planes.get(plane)?;
+        if row >= p.rows {
+            return None;
+        }
+        let start = p.start + row * p.stride;
+        Some(bytemuck::cast_slice(p.data.get(start..start + p.width)?))
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.planes.iter().map(|p| p.data.capacity() * 2).sum()
+    }
 }
 
 
@@ -5251,6 +5365,37 @@ mod tests {
         for (i, last) in [23, 61, 101].into_iter().enumerate() {
             assert_eq!(output.planes[i].data.last(), Some(&last));
             assert_eq!(output.planes[i].data, reference.planes[i].data);
+        }
+    }
+
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn worker_picture_keeps_cropped_wide_rows_and_clipping() {
+        for depth in [10, 12, 14] {
+            for chroma in 0..=3 {
+                let mut pic = Picture::new(32, 32, chroma, depth, depth);
+                pic.luma.fill_with(|i| (i * 29) as i32);
+                pic.cb.fill_with(|i| (i * 37) as i32);
+                pic.cr.fill_with(|i| (i * 41) as i32);
+                let crop = FrameCropMargins { left: 2, top: 4, right: 4, bottom: 6 };
+                let (expected, _, _) = picture_to_video_frame(&mut pic, Some(17), crop, true);
+                let Samples::U16(words) = &pic.luma else { panic!() };
+                let first = words[4 * 32 + 2..].as_ptr().cast::<u8>();
+                let DisplayFrame::Native(view) = DisplayFrame::from_worker(pic, Some(17), crop) else {
+                    panic!("expected wide output")
+                };
+                assert_eq!(view.row(0, 0).unwrap().as_ptr(), first);
+                assert_eq!(view.pts(), Some(17));
+                assert_eq!(view.plane_count(), expected.planes.len());
+                assert!(view.row(expected.planes.len(), 0).is_none());
+                for (p, plane) in expected.planes.iter().enumerate() {
+                    assert_eq!(view.rows(p), plane.data.len() / plane.stride);
+                    assert!(view.row(p, view.rows(p)).is_none());
+                    for (y, bytes) in plane.data.chunks_exact(plane.stride).enumerate() {
+                        assert_eq!(view.row(p, y), Some(bytes));
+                    }
+                }
+            }
         }
     }
 
