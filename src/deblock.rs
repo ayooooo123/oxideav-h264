@@ -1023,6 +1023,23 @@ pub(crate) fn filter_lines_luma<const N: usize>(
     beta: i32,
     max: i32,
 ) {
+    // Internal edges and most inter boundaries never use §8.7.2.4.
+    // Select once per edge, outside the independent sample lanes.
+    if bs.iter().any(|&b| b >= 4) {
+        filter_luma_edge::<N, true>(e, bs, tc0, alpha, beta, max);
+    } else {
+        filter_luma_edge::<N, false>(e, bs, tc0, alpha, beta, max);
+    }
+}
+
+fn filter_luma_edge<const N: usize, const MAY_STRONG: bool>(
+    e: &mut EdgeLines<N>,
+    bs: &[i32; N],
+    tc0: &[i32; N],
+    alpha: i32,
+    beta: i32,
+    max: i32,
+) {
     let strong_near = (alpha >> 2) + 2;
     for k in 0..N {
         let (p0, p1, p2, p3) = (e.p[0][k], e.p[1][k], e.p[2][k], e.p[3][k]);
@@ -1079,7 +1096,7 @@ pub(crate) fn filter_lines_luma<const N: usize>(
         } else {
             q2
         };
-        let strong = b >= 4;
+        let strong = MAY_STRONG && b >= 4;
         let pick = |orig: i32, normal: i32, strong_v: i32| {
             if !on {
                 orig
@@ -1249,7 +1266,7 @@ mod tests {
             let max = (1i32 << bit_depth) - 1;
             for qp_avg in [10, 20, 28, 36, 44, 51] {
                 for chroma in [false, true] {
-                    for _ in 0..40 {
+                    for case in 0..80 {
                         let mut e = EdgeLines::<EDGE_LINES>::new();
                         let mut bs = [0i32; EDGE_LINES];
                         let mut tc0 = [0i32; EDGE_LINES];
@@ -1261,7 +1278,7 @@ mod tests {
                             continue;
                         };
                         for k in 0..EDGE_LINES {
-                            bs[k] = rnd(4);
+                            bs[k] = rnd(if case < 40 { 4 } else { 3 });
                             tc0[k] = tc0_from(bs[k] as u8, index_a, bit_depth);
                             for i in 0..8 {
                                 lines[k][i] = (base + rnd(2 * spread) - spread).clamp(0, max);

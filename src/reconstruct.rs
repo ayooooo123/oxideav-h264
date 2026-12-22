@@ -11962,11 +11962,8 @@ impl FrameMbEdges<'_> {
     fn filter_luma<S: Sample>(&self, buf: &mut [S], stride: usize, x0: usize, y0: usize) {
         for horizontal in [false, true] {
             for edge in 0..4i32 {
-                let mut bs = [0i32; EDGE_LINES];
-                for (k, b) in bs.iter_mut().enumerate() {
-                    *b = self.bs(horizontal, edge, k as i32 / 4);
-                }
-                if bs.iter().all(|&b| b == 0) {
+                let strengths: [i32; 4] = std::array::from_fn(|i| self.bs(horizontal, edge, i as i32));
+                if strengths == [0; 4] {
                     continue;
                 }
                 let p_qp = match (edge, horizontal) {
@@ -11981,7 +11978,9 @@ impl FrameMbEdges<'_> {
                 else {
                     continue;
                 };
-                let tc0: [i32; EDGE_LINES] = tc0_lanes(&bs, index_a, self.bit_depth);
+                let thresholds = tc0_lanes(&strengths, index_a, self.bit_depth);
+                let bs = std::array::from_fn(|k| strengths[k / 4]);
+                let tc0 = std::array::from_fn(|k| thresholds[k / 4]);
                 let (q0, across, along) = if horizontal {
                     ((y0 + 4 * edge as usize) * stride + x0, stride, 1)
                 } else {
@@ -12520,16 +12519,11 @@ fn deblock_chroma_mb_frame(
         };
         let lines = if horizontal { 8 } else { mbh_c as usize };
         let mut bs = [0i32; EDGE_LINES];
-        for (k, b) in bs.iter_mut().enumerate().take(lines) {
-            // The luma segment of chroma line k (SubWidthC = 2 across
-            // a horizontal edge, SubHeightC down a vertical one).
-            let seg = if horizontal {
-                k / 2
-            } else {
-                k * sub_h as usize / 4
-            } as i32;
-            let recorded = luma_bs[luma_bs_index(0, 0, 0, horizontal, luma_edge, seg)];
-            *b = if recorded != BS_NOT_DERIVED {
+        // Four luma segments cover either eight or sixteen chroma
+        // lines. Derive a missing strength only once per segment.
+        for (seg, group) in bs[..lines].chunks_exact_mut(lines / 4).enumerate() {
+            let recorded = luma_bs[luma_bs_index(0, 0, 0, horizontal, luma_edge, seg as i32)];
+            let strength = if recorded != BS_NOT_DERIVED {
                 recorded as i32
             } else if off != 0 {
                 // An internal luma edge skipped for the 8x8 transform.
@@ -12552,6 +12546,7 @@ fn deblock_chroma_mb_frame(
             } else {
                 0
             };
+            group.fill(strength);
         }
         if bs.iter().all(|&b| b == 0) {
             continue;
