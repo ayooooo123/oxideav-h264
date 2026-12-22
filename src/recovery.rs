@@ -30,7 +30,7 @@ pub(crate) struct Recovery {
 impl Recovery {
     pub fn announce(&mut self, count: u32) {
         if !self.presenting {
-            self.count = Some(count);
+            self.count = Some(self.count.map_or(count, |old| old.min(count)));
         }
     }
 
@@ -47,10 +47,15 @@ impl Recovery {
         }
         if let Some(count) = self.count.take() {
             let mask = (1u32 << bits) - 1;
-            self.target = Some(number.wrapping_add(count) & mask);
-            if count == 0 {
-                self.target = None;
-                return true;
+            // Compare distances in frame_num space, not decode order. A
+            // later refresh cannot postpone a closer recovery point. A
+            // count outside 0..MaxFrameNum is not a valid offset (D.2.8).
+            if count <= mask && self.target.is_none_or(|old| count < (old.wrapping_sub(number) & mask)) {
+                if count == 0 {
+                    self.target = None;
+                    return true;
+                }
+                self.target = Some(number.wrapping_add(count) & mask);
             }
         }
         match self.target {
@@ -78,6 +83,31 @@ impl Recovery {
 #[cfg(test)]
 mod tests {
     use super::Recovery;
+
+    #[test]
+    fn overlapping_refresh_selects_the_first_reference_across_wrap() {
+        let mut gate = Recovery::default();
+        gate.announce(5);
+        assert!(!gate.entry(14, 4, false, true, true));
+        gate.announce(1);
+        assert!(!gate.entry(15, 4, false, true, true));
+        gate.announce(6);
+        assert!(!gate.entry(0, 4, false, false, false));
+        let hit = gate.entry(0, 4, false, false, true);
+        assert!(!gate.present(false));
+        assert!(gate.present(hit));
+        assert!(gate.present(false));
+    }
+
+    #[test]
+    fn out_of_range_refresh_does_not_turn_into_a_zero_distance_entry() {
+        let mut gate = Recovery::default();
+        gate.announce(16);
+        assert!(!gate.entry(3, 4, false, false, true));
+        assert!(!gate.present(false));
+        let intra = gate.entry(4, 4, false, true, true);
+        assert!(gate.present(intra));
+    }
 
     #[test]
     fn refresh_wraps_and_waits_for_the_reference_in_output_order() {
