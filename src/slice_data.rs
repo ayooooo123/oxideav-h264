@@ -55,6 +55,53 @@ use crate::pps::Pps;
 use crate::slice_header::{SliceHeader, SliceType};
 use crate::sps::Sps;
 
+/// In raster order CABAC only looks to the left and above (§9.3.3.1.1).
+/// Keep a few rows together to amortize retaining the last row. The
+/// slice still advances and reports errors in absolute picture addresses.
+fn cabac_grid_addr(grid: &mut CabacNeighbourGrid, origin: &mut u32, addr: u32, size: u32) -> u32 {
+    let local = addr - *origin;
+    if local < grid.mbs.len() as u32 || addr >= size {
+        return local;
+    }
+    let width = grid.width_in_mbs;
+    // A slice may start several rows down. In that case the entire
+    // fresh grid, including this preceding row, is still unavailable.
+    *origin = (addr / width - 1) * width;
+    let last = grid.mbs.len() - width as usize;
+    grid.mbs.copy_within(last.., 0);
+    grid.mbs.truncate((size - *origin) as usize);
+    grid.mbs[width as usize..].fill(Default::default());
+    addr - *origin
+}
+
+#[test]
+fn cabac_rows_keep_only_the_current_slices_neighbours() {
+    let width = 7u32;
+    let size = width * 17;
+    for first in [0, 3, 27, 28, 56, 108, size - 1] {
+        let mut small = CabacNeighbourGrid::new(width, 4);
+        let mut origin = 0;
+        for addr in first..size + width + 1 {
+            let local = cabac_grid_addr(&mut small, &mut origin, addr, size);
+            let (left, above) = small.neighbour_mb_addrs(local);
+            let value = |idx: Option<u32>| {
+                idx.and_then(|i| small.mbs.get(i as usize))
+                    .filter(|m| m.available).map(|m| m.mvd_l0_x[0])
+            };
+            let expected = |i: u32| (first..size).contains(&i).then_some(i as i16);
+            assert_eq!(value(left), if addr % width == 0 { None } else { expected(addr - 1) });
+            assert_eq!(value(above), addr.checked_sub(width).and_then(expected));
+            let cell = small.mbs.get_mut(local as usize);
+            assert_eq!(cell.is_some(), addr < size);
+            if let Some(m) = cell {
+                assert!(!m.available);
+                m.available = true;
+                m.mvd_l0_x[0] = addr as i16;
+            }
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SliceDataError {
     /// §7.3.2.9 / A.2.3 — data-partitioned slices are CAVLC-only.
@@ -358,8 +405,15 @@ fn parse_slice_data_impl(
         // §9.3.3.1.1.9 — CABAC residual neighbour grid; populated per MB
         // as the walker steps, and consulted when deriving `ctxIdxInc`
         // for coded_block_flag / ref_idx / mvd on subsequent MBs.
-        let mut cabac_nb = CabacNeighbourGrid::new_mbaff(pic_w_mbs, pic_h_mbs, mbaff_frame_flag);
+        let rows = if mbaff_frame_flag || mb_map.is_some() || crate::macroblock_layer::trace_mb_addresses() {
+            pic_h_mbs
+        } else {
+            pic_h_mbs.min(4)
+        };
+        let mut cabac_nb = CabacNeighbourGrid::new_mbaff(pic_w_mbs, rows, mbaff_frame_flag);
+        let mut origin = 0;
         loop {
+            let ctx_addr = cabac_grid_addr(&mut cabac_nb, &mut origin, curr_mb_addr, pic_size_in_mbs);
             // Debug marker for bin-level trace: emit a MB-boundary line
             // (gated on OXIDEAV_H264_BIN_TRACE) so downstream tooling can
             // slice the bin trace into MB segments.
@@ -386,7 +440,7 @@ fn parse_slice_data_impl(
             if mbaff_frame_flag {
                 let eff = pending_pair_flag
                     .unwrap_or_else(|| infer_pair_field_flag(&cabac_nb, curr_mb_addr, pic_w_mbs));
-                if let Some(slot) = cabac_nb.mbs.get_mut(curr_mb_addr as usize) {
+                if let Some(slot) = cabac_nb.mbs.get_mut(ctx_addr as usize) {
                     slot.mb_field_decoding_flag = eff;
                 }
             }
@@ -400,7 +454,7 @@ fn parse_slice_data_impl(
             // rebuilds below once we know the MB is not skipped.
             let mut skip_nctx = NeighbourCtx::default();
             let (skip_a_addr, skip_b_addr) =
-                cabac_nb.neighbour_mb_addrs_mbaff(curr_mb_addr, mbaff_frame_flag);
+                cabac_nb.neighbour_mb_addrs_mbaff(ctx_addr, mbaff_frame_flag);
             if let Some(a) = skip_a_addr
                 && let Some(info) = cabac_nb.mbs.get(a as usize)
                 && info.available
@@ -458,7 +512,7 @@ fn parse_slice_data_impl(
                     // into the CABAC neighbour grid so subsequent MBs see
                     // the correct condTermFlag for mb_skip_flag and
                     // downstream syntax elements.
-                    if let Some(slot) = cabac_nb.mbs.get_mut(curr_mb_addr as usize) {
+                    if let Some(slot) = cabac_nb.mbs.get_mut(ctx_addr as usize) {
                         slot.available = true;
                         slot.is_skip = true;
                         slot.is_intra = false;
@@ -538,7 +592,7 @@ fn parse_slice_data_impl(
                     // currMbFrameFlag (the loop-top stamp used the
                     // §7.4.4 inference, which the decoded bit may
                     // contradict).
-                    if let Some(slot) = cabac_nb.mbs.get_mut(curr_mb_addr as usize) {
+                    if let Some(slot) = cabac_nb.mbs.get_mut(ctx_addr as usize) {
                         slot.mb_field_decoding_flag = flag;
                     }
                     // Retroactively patch the top MB of this pair if
@@ -563,7 +617,7 @@ fn parse_slice_data_impl(
                 // (same row, x-1), B = above (row above, same x).
                 let mut nctx = NeighbourCtx::default();
                 let (a_addr, b_addr) =
-                    cabac_nb.neighbour_mb_addrs_mbaff(curr_mb_addr, mbaff_frame_flag);
+                    cabac_nb.neighbour_mb_addrs_mbaff(ctx_addr, mbaff_frame_flag);
                 if let Some(a) = a_addr
                     && let Some(info) = cabac_nb.mbs.get(a as usize)
                     && info.available
@@ -634,7 +688,7 @@ fn parse_slice_data_impl(
                     chroma_array_type,
                     transform_8x8_mode_flag: pps.transform_8x8_mode_flag(),
                     cavlc_nc: None,
-                    current_mb_addr: curr_mb_addr,
+                    current_mb_addr: ctx_addr,
                     constrained_intra_pred_flag: pps.constrained_intra_pred_flag,
                     num_ref_idx_l0_active_minus1: slice_header.num_ref_idx_l0_active_minus1,
                     num_ref_idx_l1_active_minus1: slice_header.num_ref_idx_l1_active_minus1,
@@ -750,7 +804,7 @@ fn parse_slice_data_impl(
                         // subsequent MBs see its availability + I_PCM
                         // classification (§9.3.3.1.1.* — I_PCM has
                         // specific condTerm rules, e.g. all CBFs = 1).
-                        if let Some(slot) = cabac_nb.mbs.get_mut(curr_mb_addr as usize) {
+                        if let Some(slot) = cabac_nb.mbs.get_mut(ctx_addr as usize) {
                             slot.available = true;
                             slot.is_intra = true;
                             slot.is_i_pcm = true;
@@ -828,7 +882,7 @@ fn parse_slice_data_impl(
                 // `available = true` for coded MBs; I_PCM / skip paths
                 // populate this field in their own slot-update blocks
                 // above.
-                if let Some(slot) = cabac_nb.mbs.get_mut(curr_mb_addr as usize) {
+                if let Some(slot) = cabac_nb.mbs.get_mut(ctx_addr as usize) {
                     slot.mb_field_decoding_flag = flag;
                 }
                 if mbaff_frame_flag && curr_mb_addr % 2 == 1 {

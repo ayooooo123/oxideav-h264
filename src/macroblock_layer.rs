@@ -1642,6 +1642,11 @@ impl Default for CabacMbNeighbourInfo {
     }
 }
 
+/// Traces refer to full-picture macroblock addresses.
+pub(crate) fn trace_mb_addresses() -> bool {
+    dbg_general_enabled() || dbg_mbtype_trace_enabled() || dbg_mb_trace_target().is_some()
+}
+
 /// Slice-scoped MB grid for CABAC neighbour lookups (§9.3.3.1.1.*).
 ///
 /// Sized `pic_width_in_mbs * pic_height_in_mbs`. Mirrors the CAVLC
