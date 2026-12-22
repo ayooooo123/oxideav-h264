@@ -147,18 +147,36 @@ mod tests {
         for depth in [10, 12, 14] {
             let max = (1 << depth) - 1;
             let src = make_plane(15, 21, |x, y| {
-                if (x + 3 * y) % 5 < 2 { max } else { (x * 151 + y * 991) & max }
+                if (x + 3 * y) % 5 < 2 {
+                    max
+                } else {
+                    (x * 151 + y * 991) & max
+                }
             });
             for xf in [1, 3] {
                 for yf in [1, 3] {
                     let mut expected = [-1; 16 * 11];
                     let mut got = expected;
                     scalar::interpolate_luma(
-                        &src, 15, 13, 21, 2, 2, xf, yf, 8, 16, depth, &mut expected, 11,
-                    ).unwrap();
+                        &src,
+                        15,
+                        13,
+                        21,
+                        2,
+                        2,
+                        xf,
+                        yf,
+                        8,
+                        16,
+                        depth,
+                        &mut expected,
+                        11,
+                    )
+                    .unwrap();
                     chunked::interpolate_luma(
                         &src, 15, 13, 21, 2, 2, xf, yf, 8, 16, depth, &mut got, 11,
-                    ).unwrap();
+                    )
+                    .unwrap();
                     assert_eq!(got, expected, "depth={depth} xf={xf} yf={yf}");
                 }
             }
@@ -170,19 +188,52 @@ mod tests {
         for depth in [8, 10, 12, 14, 15, 16] {
             let max = (1 << depth) - 1;
             let src = make_plane(32, 27, |x, y| {
-                if ((x * 7) ^ (y + x / 2)) % 11 < 5 { max } else { 0 }
+                if ((x * 7) ^ (y + x / 2)) % 11 < 5 {
+                    max
+                } else {
+                    0
+                }
             });
             for (x, y) in [(4, 5), (-1, 15)] {
                 for (xf, yf) in [(2, 2), (2, 3), (1, 2), (0, 1), (3, 0)] {
                     let mut expected = [0; 16 * 16];
                     let mut actual = expected;
                     scalar::interpolate_luma(
-                        &src, 32, 32, 27, x, y, xf, yf, 16, 16, depth, &mut expected, 16,
-                    ).unwrap();
+                        &src,
+                        32,
+                        32,
+                        27,
+                        x,
+                        y,
+                        xf,
+                        yf,
+                        16,
+                        16,
+                        depth,
+                        &mut expected,
+                        16,
+                    )
+                    .unwrap();
                     chunked::interpolate_luma(
-                        &src, 32, 32, 27, x, y, xf, yf, 16, 16, depth, &mut actual, 16,
-                    ).unwrap();
-                    assert_eq!(actual, expected, "{depth} bits, ({x}, {y}), phase {xf},{yf}");
+                        &src,
+                        32,
+                        32,
+                        27,
+                        x,
+                        y,
+                        xf,
+                        yf,
+                        16,
+                        16,
+                        depth,
+                        &mut actual,
+                        16,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        actual, expected,
+                        "{depth} bits, ({x}, {y}), phase {xf},{yf}"
+                    );
                 }
             }
         }
@@ -236,7 +287,10 @@ mod tests {
                         &src, 20, 16, 16, int_x, int_y, x_frac, y_frac, 8, 8, 8, &mut c, 8,
                     )
                     .unwrap();
-                    assert_eq!(s, c, "luma padded ({int_x},{int_y}) xf={x_frac} yf={y_frac}");
+                    assert_eq!(
+                        s, c,
+                        "luma padded ({int_x},{int_y}) xf={x_frac} yf={y_frac}"
+                    );
                 }
             }
         }

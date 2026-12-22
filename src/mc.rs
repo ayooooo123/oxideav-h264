@@ -456,7 +456,12 @@ pub(crate) fn chroma(
     // that row unrounded: eq. 8-270 rounds only the final six-bit shift.
     #[inline(always)]
     fn rows<const W: usize>(
-        win: &[i32], h: usize, xf: i32, yf: i32, dst: &mut [i32], stride: usize,
+        win: &[i32],
+        h: usize,
+        xf: i32,
+        yf: i32,
+        dst: &mut [i32],
+        stride: usize,
     ) {
         let horizontal = |r: usize| -> [i32; W] {
             let row = &win[r * (W + 1)..][..W + 1];
@@ -542,7 +547,12 @@ mod tests {
                 })
                 .collect();
             let stored = Samples::from_i32(&input, depth);
-            let src = PlaneSrc::Flat { data: stored.as_ref(), stride, width, height };
+            let src = PlaneSrc::Flat {
+                data: stored.as_ref(),
+                stride,
+                width,
+                height,
+            };
             for (w, h) in [(2, 4), (4, 2), (8, 8), (16, 16), (5, 7)] {
                 for (x, y) in [(2, 1), (-2, -1), (21, 17)] {
                     for xf in 0..8 {
@@ -553,8 +563,12 @@ mod tests {
                             crate::simd::scalar::interpolate_chroma(
                                 &input, stride, width, height, x, y, xf, yf, w as u32, h as u32,
                                 depth, &mut want, 19,
-                            ).unwrap();
-                            assert_eq!(got, want, "{depth}-bit {w}x{h} at {x},{y}, phase {xf},{yf}");
+                            )
+                            .unwrap();
+                            assert_eq!(
+                                got, want,
+                                "{depth}-bit {w}x{h} at {x},{y}, phase {xf},{yf}"
+                            );
                         }
                     }
                 }

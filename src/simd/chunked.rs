@@ -555,7 +555,9 @@ pub fn interpolate_luma(
         if x0 + wu + 5 <= src_width
             && y0 + hu + 5 <= src_height
             && src_stride >= src_width
-            && (y0 + hu + 5).checked_mul(src_stride).is_some_and(|end| end <= src.len())
+            && (y0 + hu + 5)
+                .checked_mul(src_stride)
+                .is_some_and(|end| end <= src.len())
         {
             let h_off = (2 + usize::from(y_frac == 3)) * src_stride;
             let v_off = 2 + usize::from(x_frac == 3);
