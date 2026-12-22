@@ -11962,11 +11962,8 @@ impl FrameMbEdges<'_> {
     fn filter_luma<S: Sample>(&self, buf: &mut [S], stride: usize, x0: usize, y0: usize) {
         for horizontal in [false, true] {
             for edge in 0..4i32 {
-                let mut bs = [0i32; EDGE_LINES];
-                for (k, b) in bs.iter_mut().enumerate() {
-                    *b = self.bs(horizontal, edge, k as i32 / 4);
-                }
-                if bs.iter().all(|&b| b == 0) {
+                let strengths: [i32; 4] = std::array::from_fn(|k| self.bs(horizontal, edge, k as i32));
+                if strengths == [0; 4] {
                     continue;
                 }
                 let p_qp = match (edge, horizontal) {
@@ -11981,12 +11978,19 @@ impl FrameMbEdges<'_> {
                 else {
                     continue;
                 };
-                let tc0: [i32; EDGE_LINES] = tc0_lanes(&bs, index_a, self.bit_depth);
                 let (q0, across, along) = if horizontal {
                     ((y0 + 4 * edge as usize) * stride + x0, stride, 1)
                 } else {
                     (y0 * stride + x0 + 4 * edge as usize, 1, stride)
                 };
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                if crate::deblock::x86_64::normal(
+                    buf, q0, stride, horizontal, strengths, (alpha, beta, index_a), self.bit_depth,
+                ) {
+                    continue;
+                }
+                let bs = std::array::from_fn(|k| strengths[k / 4]);
+                let tc0: [i32; EDGE_LINES] = tc0_lanes(&bs, index_a, self.bit_depth);
                 let mut lines = EdgeLines::<EDGE_LINES>::new();
                 lines.load(buf, q0, across, along, EDGE_LINES, 4);
                 filter_lines_luma(&mut lines, &bs, &tc0, alpha, beta, self.max);

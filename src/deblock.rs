@@ -19,6 +19,9 @@
 
 use crate::sample_plane::Sample;
 
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+pub(crate) mod x86_64;
+
 // --------------------------------------------------------------------
 // Public types
 // --------------------------------------------------------------------
@@ -1298,6 +1301,65 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[test]
+    fn packed_normal_edges_match_scalar_in_both_directions() {
+        fn compare<S: Sample>(depth: u32) {
+            let mut seed = 17u32;
+            let mut rand = |n: i32| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as i32 % n
+            };
+            let max = (1 << depth) - 1;
+            let stride = 23;
+            let q0 = 5 * stride + 5;
+            for horizontal in [false, true] {
+                let (across, along) = if horizontal { (stride, 1) } else { (1, stride) };
+                for qp in [16, 24, 35, 47, 51] {
+                    let thresholds = edge_alpha_beta(qp, 0, 0, depth).unwrap();
+                    for pattern in 0..256 {
+                        let bs = std::array::from_fn(|i| (pattern >> (i * 2)) & 3);
+                        let mut buf = [S::put(47); 23 * 21];
+                        let mut expected = buf;
+                        for k in 0..16 {
+                            let pos = q0 + along * k - 4 * across;
+                            let center = rand(max + 1);
+                            let spread = rand(2 * thresholds.1 + 1);
+                            let line = std::array::from_fn(|_| {
+                                (center + rand(2 * spread + 1) - spread).clamp(0, max)
+                            });
+                            let want = run_filter(Plane::Luma, line, FilterParams {
+                                bs: bs[k / 4] as u8, qp_avg: qp, filter_offset_a: 0,
+                                filter_offset_b: 0, bit_depth: depth,
+                            });
+                            for i in 0..8 {
+                                buf[pos + across * i] = S::put(line[i]);
+                                expected[pos + across * i] = S::put(want[i]);
+                            }
+                        }
+                        assert!(x86_64::normal(&mut buf, q0, stride, horizontal, bs, thresholds, depth));
+                        assert_eq!(buf, expected, "depth={depth} qp={qp} horizontal={horizontal} bs={bs:?}");
+                    }
+                }
+            }
+        }
+        compare::<u8>(8);
+        for depth in [9, 10, 12] {
+            compare::<u16>(depth);
+        }
+        for (depth, bs) in [(10, [1, 1, 3, 4]), (10, [2; 4]), (14, [2; 4])] {
+            let mut buf = [80u16; 16 * 8];
+            buf[4 * 16..].fill(91);
+            if depth == 10 && bs[3] != 4 {
+                buf[4 * 16 + 15] = u16::MAX;
+            }
+            let before = buf;
+            let thresholds = edge_alpha_beta(51, 0, 0, depth).unwrap();
+            assert!(!x86_64::normal(&mut buf, 64, 16, true, bs, thresholds, depth));
+            assert_eq!(buf, before);
         }
     }
 
