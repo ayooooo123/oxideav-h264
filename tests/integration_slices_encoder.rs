@@ -78,8 +78,9 @@ fn run(cfg: &SlicesConfig, n: usize) -> SlicesEncoded {
     encode_slices_sequence(cfg, &refs)
 }
 
-fn decode_ours(annex_b: &[u8]) -> Vec<oxideav_core::VideoFrame> {
+fn decode_ours(annex_b: &[u8], threads: usize) -> Vec<oxideav_core::VideoFrame> {
     let mut dec = H264CodecDecoder::new(CodecId::new("h264"));
+    dec.set_threads(threads);
     let pkt = Packet::new(0, TimeBase::new(1, 25), annex_b.to_vec()).with_pts(0);
     dec.send_packet(&pkt).expect("send_packet");
     dec.flush().expect("flush");
@@ -95,7 +96,7 @@ fn decode_ours(annex_b: &[u8]) -> Vec<oxideav_core::VideoFrame> {
 }
 
 fn assert_bit_exact(enc: &SlicesEncoded, tag: &str) {
-    let decoded = decode_ours(&enc.annex_b);
+    let decoded = decode_ours(&enc.annex_b, 1);
     assert_eq!(decoded.len(), enc.recon_frames.len(), "{tag}: frame count");
     for (i, (vf, (ry, ru, rv))) in decoded.iter().zip(enc.recon_frames.iter()).enumerate() {
         for (plane, (exp, name)) in vf
@@ -229,6 +230,24 @@ fn slices_constrained_intra_pred_p_pictures() {
     );
     assert_bit_exact(&enc, "slices-cip");
     ffmpeg_check(&enc, "slices-cip");
+}
+
+#[test]
+fn threaded_slices_preserve_mid_row_runs_in_arbitrary_order() {
+    let mut cfg = base_cfg();
+    cfg.mbs_per_slice = 7; // Six macroblocks per row: adjacent slices share a row.
+    cfg.aso = true;
+    let enc = run(&cfg, 4);
+    for budget in [2, 4] {
+        let frames = decode_ours(&enc.annex_b, budget);
+        assert_eq!(frames.len(), enc.recon_frames.len());
+        for (frame, (y, u, v)) in frames.iter().zip(&enc.recon_frames) {
+            assert_eq!(frame.planes.len(), 3);
+            for (plane, expected) in frame.planes.iter().zip([y, u, v]) {
+                assert_eq!(&plane.data[..], &expected[..]);
+            }
+        }
+    }
 }
 
 #[test]

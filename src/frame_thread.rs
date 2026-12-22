@@ -25,7 +25,7 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use oxideav_core::VideoFrame;
+use crate::h264_decoder::DisplayFrame;
 
 use crate::mc::PlaneSrc;
 use crate::picture::MotionGrids;
@@ -49,7 +49,7 @@ pub struct SharedPlanes {
     progress: Mutex<usize>,
     cond: Condvar,
     /// The §C.4 output frame, set when the whole picture is done.
-    output: Mutex<Option<VideoFrame>>,
+    output: Mutex<Option<DisplayFrame>>,
     done: OnceLock<bool>,
     /// The picture's §8.4.1 motion, set once the job derived it (the
     /// co-located motion of later B slices).
@@ -177,8 +177,8 @@ impl SharedPlanes {
     }
 
     /// Store the finished output frame and mark the picture done.
-    pub(crate) fn finish(&self, frame: Option<VideoFrame>) {
-        *self.output.lock().unwrap_or_else(|e| e.into_inner()) = frame;
+    pub(crate) fn finish(&self, frame: DisplayFrame) {
+        *self.output.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
         let _ = self.done.set(true);
         let _g = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         self.cond.notify_all();
@@ -201,7 +201,7 @@ impl SharedPlanes {
     }
 
     /// Take the output frame (after [`Self::wait_done`]).
-    pub(crate) fn take_output(&self) -> Option<VideoFrame> {
+    pub(crate) fn take_output(&self) -> Option<DisplayFrame> {
         self.output.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
@@ -626,17 +626,20 @@ pub(crate) fn run_pixels(
 ) -> bool {
     let mb_w = grid.width_in_mbs as usize;
     let mb_h = grid.height_in_mbs as usize;
-    let mut rows_inter: Vec<Vec<(usize, usize)>> = vec![Vec::new(); mb_h];
-    let mut rows_intra: Vec<Vec<(usize, usize)>> = vec![Vec::new(); mb_h];
-    for (si, w) in works.iter().enumerate() {
-        for (ji, j) in w.plan.inter.iter().enumerate() {
-            if let Some(r) = rows_inter.get_mut(j.mb_y() as usize) {
-                r.push((si, ji));
+    // Keep each run in its slice's plan. Slices may start mid-row and
+    // arrive in any order; preserve their order within each row.
+    let mut rows_inter = vec![Vec::new(); mb_h];
+    let mut rows_intra = vec![Vec::new(); mb_h];
+    let row = |addr: u32| addr as usize / mb_w.max(1);
+    for w in works {
+        for jobs in w.plan.inter.chunk_by(|a, b| a.mb_y() == b.mb_y()) {
+            if let Some(r) = rows_inter.get_mut(jobs[0].mb_y() as usize) {
+                r.push((w, jobs));
             }
         }
-        for (ii, &(_, addr, _)) in w.plan.intra.iter().enumerate() {
-            if let Some(r) = rows_intra.get_mut(addr as usize / mb_w.max(1)) {
-                r.push((si, ii));
+        for jobs in w.plan.intra.chunk_by(|a, b| row(a.1) == row(b.1)) {
+            if let Some(r) = rows_intra.get_mut(row(jobs[0].1)) {
+                r.push((w, jobs));
             }
         }
     }
@@ -660,50 +663,45 @@ pub(crate) fn run_pixels(
     for y in 0..mb_h {
         // Wait for the reference rows this row's motion reaches.
         needs.clear();
-        for &(si, ji) in &rows_inter[y] {
-            let w = &works[si];
-            w.plan.inter[ji].ref_bands(&w.plan, cat, height, chroma_band_rows, |list, ref_idx, band| {
-                if let Some(p) = w.refs.ref_planes(list, ref_idx as u32) {
-                    let key = p as *const SharedPlanes;
-                    match needs.iter_mut().find(|n| n.0 == key) {
-                        Some(n) => n.1 = n.1.max(band),
-                        None => needs.push((key, band, p)),
+        let inter = rows_inter[y]
+            .iter()
+            .flat_map(|&(w, jobs)| jobs.iter().map(move |j| (w, j)));
+        for (w, job) in inter.clone() {
+            job.ref_bands(
+                &w.plan,
+                cat,
+                height,
+                chroma_band_rows,
+                |list, ref_idx, band| {
+                    if let Some(p) = w.refs.ref_planes(list, ref_idx as u32) {
+                        let key = p as *const SharedPlanes;
+                        match needs.iter_mut().find(|n| n.0 == key) {
+                            Some(n) => n.1 = n.1.max(band),
+                            None => needs.push((key, band, p)),
+                        }
                     }
-                }
-            });
+                },
+            );
         }
         for &(_, band, p) in &needs {
             if !p.wait_band(band) {
                 return false;
             }
         }
-        for &(si, ji) in &rows_inter[y] {
-            let w = &works[si];
+        for (w, job) in inter {
             if let Err(e) = reconstruct::ft_inter_mb(
-                &w.sd,
-                &w.plan.inter[ji],
-                &w.plan,
-                &w.header,
-                &w.sps,
-                &w.pps,
-                &w.refs,
-                pic,
+                &w.sd, job, &w.plan, &w.header, &w.sps, &w.pps, &w.refs, pic,
             ) {
                 eprintln!("h264 frame thread: inter macroblock skipped: {e}");
             }
         }
-        for &(si, ii) in &rows_intra[y] {
-            let w = &works[si];
-            if let Err(e) = reconstruct::ft_intra_mb(
-                &w.sd,
-                w.plan.intra[ii],
-                &w.header,
-                &w.sps,
-                &w.pps,
-                pic,
-                grid,
-            ) {
-                eprintln!("h264 frame thread: intra macroblock skipped: {e}");
+        for &(w, jobs) in &rows_intra[y] {
+            for &mb in jobs {
+                if let Err(e) =
+                    reconstruct::ft_intra_mb(&w.sd, mb, &w.header, &w.sps, &w.pps, pic, grid)
+                {
+                    eprintln!("h264 frame thread: intra macroblock skipped: {e}");
+                }
             }
         }
         match &deblock {
