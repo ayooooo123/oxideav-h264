@@ -211,6 +211,37 @@ mod tests {
         }
     }
 
+    /// Interior fast-path boundary: the block fits inside the visible plane,
+    /// but its 6-tap footprint can leave the visible area and needs edge
+    /// clamping. Padding must never leak into the result.
+    #[test]
+    fn luma_chunked_interior_guard_clamps_padded_plane() {
+        let src = make_plane(20, 20, |x, y| {
+            if x < 16 && y < 16 {
+                (x * 5 + y * 11) & 0xff
+            } else {
+                999
+            }
+        });
+        for &(int_x, int_y) in &[(6i32, 6i32), (0, 0), (0, 1), (1, 0), (1, 1)] {
+            for x_frac in 0..=3u8 {
+                for y_frac in 0..=3u8 {
+                    let mut s = vec![0i32; 8 * 8];
+                    let mut c = vec![0i32; 8 * 8];
+                    scalar::interpolate_luma(
+                        &src, 20, 16, 16, int_x, int_y, x_frac, y_frac, 8, 8, 8, &mut s, 8,
+                    )
+                    .unwrap();
+                    chunked::interpolate_luma(
+                        &src, 20, 16, 16, int_x, int_y, x_frac, y_frac, 8, 8, 8, &mut c, 8,
+                    )
+                    .unwrap();
+                    assert_eq!(s, c, "luma padded ({int_x},{int_y}) xf={x_frac} yf={y_frac}");
+                }
+            }
+        }
+    }
+
     /// 1/8-pel chroma — every fractional combination on a couple of
     /// block sizes.
     #[test]
