@@ -25,7 +25,7 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use oxideav_core::VideoFrame;
+use crate::h264_decoder::DisplayFrame;
 
 use crate::mc::PlaneSrc;
 use crate::picture::MotionGrids;
@@ -49,11 +49,11 @@ pub struct SharedPlanes {
     progress: Mutex<usize>,
     cond: Condvar,
     /// The §C.4 output frame, set when the whole picture is done.
-    output: Mutex<Option<VideoFrame>>,
+    output: Mutex<Option<DisplayFrame>>,
     done: OnceLock<bool>,
-    /// The picture's §8.4.1 motion, set once the job derived it (the
-    /// co-located motion of later B slices).
-    motion: OnceLock<Arc<MotionGrids>>,
+    /// Post-marking picture metadata and §8.4.1 motion. All B slices
+    /// share this view; the sample bands stay on `SharedPlanes`.
+    motion: OnceLock<Arc<Picture>>,
 }
 
 impl SharedPlanes {
@@ -84,16 +84,23 @@ impl SharedPlanes {
         }
     }
 
-    /// Publish the picture's motion.
-    pub(crate) fn set_motion(&self, m: MotionGrids) {
-        let _ = self.motion.set(Arc::new(m));
+    /// Transfer the grids once, before any B slice can read them.
+    pub(crate) fn set_motion(&self, mut pic: Picture, m: MotionGrids) {
+        pic.mb_width_in_picture = m.mb_width_in_picture;
+        pic.mv_l0_grid = m.mv_l0_grid;
+        pic.mv_l1_grid = m.mv_l1_grid;
+        pic.ref_idx_l0_grid = m.ref_idx_l0_grid;
+        pic.ref_idx_l1_grid = m.ref_idx_l1_grid;
+        pic.is_intra_grid = m.is_intra_grid;
+        pic.mb_field_flags = m.mb_field_flags;
+        let _ = self.motion.set(Arc::new(pic));
         let _g = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         self.cond.notify_all();
     }
 
     /// Block until the picture's motion is published; `None` when the
     /// job producing it failed.
-    pub(crate) fn wait_motion(&self) -> Option<Arc<MotionGrids>> {
+    pub(crate) fn wait_motion(&self) -> Option<Arc<Picture>> {
         let mut g = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(m) = self.motion.get() {
@@ -177,8 +184,8 @@ impl SharedPlanes {
     }
 
     /// Store the finished output frame and mark the picture done.
-    pub(crate) fn finish(&self, frame: Option<VideoFrame>) {
-        *self.output.lock().unwrap_or_else(|e| e.into_inner()) = frame;
+    pub(crate) fn finish(&self, frame: DisplayFrame) {
+        *self.output.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
         let _ = self.done.set(true);
         let _g = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         self.cond.notify_all();
@@ -201,7 +208,7 @@ impl SharedPlanes {
     }
 
     /// Take the output frame (after [`Self::wait_done`]).
-    pub(crate) fn take_output(&self) -> Option<VideoFrame> {
+    pub(crate) fn take_output(&self) -> Option<DisplayFrame> {
         self.output.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
@@ -512,15 +519,9 @@ impl FtProvider {
         let Some(planes) = r.planes.as_ref() else {
             return true;
         };
-        match planes.wait_motion() {
-            Some(m) => {
-                let mut pic = (*r.pic).clone();
-                pic.set_motion(&m);
-                r.pic = Arc::new(pic);
-                true
-            }
-            None => false,
-        }
+        let Some(pic) = planes.wait_motion() else { return false };
+        r.pic = pic;
+        true
     }
 }
 
