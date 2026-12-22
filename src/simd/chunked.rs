@@ -289,7 +289,7 @@ unsafe fn v_tap6_strided(p: *const i32, stride: usize) -> I32x4 {
     }
 }
 
-/// Build `(h + 5)` rows of `w` horizontal 6-tap intermediates (`b1` values, unrounded) without zero-init waste.
+/// Build only the rows of unrounded horizontal taps that the vertical pass reads.
 #[inline]
 fn build_h_strip(
     src: &[i32],
@@ -297,18 +297,16 @@ fn build_h_strip(
     src_w: usize,
     src_h: usize,
     int_x: i32,
-    int_y: i32,
+    first_y: i32,
     w: usize,
-    h: usize,
-    h_strip: &mut [[MaybeUninit<i32>; MAX_W]; MAX_H],
+    h_strip: &mut [[MaybeUninit<i32>; MAX_W]],
 ) {
-    let nrows = h + 5;
     let x0 = int_x - 2;
     let x_inside = x0 >= 0 && (x0 + (w + 5) as i32) <= src_w as i32;
     let mut row_buf = [0i32; MAX_ROW_INT];
-    for r in 0..nrows {
-        let iy = clip3(0, src_h as i32 - 1, int_y + r as i32 - 2) as usize;
-        let out_ptr = h_strip[r].as_mut_ptr().cast::<i32>();
+    for (r, row) in h_strip.iter_mut().enumerate() {
+        let iy = clip3(0, src_h as i32 - 1, first_y + r as i32) as usize;
+        let out_ptr = row.as_mut_ptr().cast::<i32>();
         if x_inside {
             let sp = unsafe { src.as_ptr().add(iy * src_stride + x0 as usize) };
             let mut x = 0;
@@ -524,18 +522,24 @@ pub fn interpolate_luma(
         return Ok(());
     }
 
-    // 4. All remaining positions need the horizontal 6-tap strip (no zero-init overhead).
+    // Only j needs the five halo rows. At a pair of odd phases the
+    // second input to the average is just b (row 2) or s (row 3).
     let mut h_strip = [[MaybeUninit::<i32>::uninit(); MAX_W]; MAX_H];
+    let rows = if x_frac == 2 || y_frac == 2 {
+        0..hu + 5
+    } else {
+        let offset = 2 + usize::from(y_frac == 3);
+        offset..offset + hu
+    };
     build_h_strip(
         src,
         src_stride,
         src_width,
         src_height,
         int_x,
-        int_y,
+        int_y + rows.start as i32 - 2,
         wu,
-        hu,
-        &mut h_strip,
+        &mut h_strip[rows],
     );
     let hs_ptr = h_strip.as_ptr().cast::<i32>();
 

@@ -22,8 +22,12 @@ default = []
 nightly = []
 
 [dependencies]
+bytemuck = "1"
 oxideav-core = "0.1.43"
 thiserror = "2"
+
+[patch.crates-io]
+oxideav-core = { git = "https://github.com/ayooooo123/oxideav-core", rev = "d6a7bbe05e08f05888d395995da9ec724e08d1dc" }
 
 
 [dev-dependencies]
