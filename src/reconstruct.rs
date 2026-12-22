@@ -582,22 +582,48 @@ impl MbWriter {
         pic.set_luma(ax, ay, v);
     }
 
+    /// Dispatch the sample width once for the whole block. Clip the
+    /// luma residual sum as it is narrowed, not in a separate pass.
+    fn store_rows<const W: usize>(
+        dst: &mut Samples, offset: usize, pitch: usize, samples: &[i32], limit: i32,
+    ) {
+        match dst {
+            Samples::U8(data) => {
+                for (row, src) in samples.chunks_exact(W).enumerate() {
+                    let start = offset + row * pitch;
+                    let dst = &mut data[start..start + W];
+                    for i in 0..W {
+                        dst[i] = u8::put(src[i]);
+                    }
+                }
+            }
+            Samples::U16(data) => {
+                let hi = limit.min(u16::MAX as i32);
+                for (row, src) in samples.chunks_exact(W).enumerate() {
+                    let start = offset + row * pitch;
+                    let dst = &mut data[start..start + W];
+                    for i in 0..W {
+                        dst[i] = src[i].max(0).min(hi) as u16;
+                    }
+                }
+            }
+        }
+    }
+
     /// Write the macroblock's 16x16 luma samples (`samples[y * 16 + x]`)
     /// — [`Self::set_luma`] for each sample, by row.
-    fn write_luma_mb(&self, pic: &mut Picture, samples: &[i32; 256]) {
+    fn write_luma_mb(&self, pic: &mut Picture, samples: &[i32; 256], bit_depth: u32) {
+        let limit = if bit_depth > 8 { (1i32 << bit_depth) - 1 } else { u16::MAX as i32 };
         let w = pic.width_in_samples as i32;
         let h = pic.height_in_samples as i32;
         let ys = self.luma_y_stride();
         if self.mb_px >= 0 && self.mb_py >= 0 && self.mb_px + 16 <= w && self.mb_py + 15 * ys < h {
-            let wu = w as usize;
-            for y in 0..16usize {
-                let o = (self.mb_py as usize + y * ys as usize) * wu + self.mb_px as usize;
-                pic.luma.write_i32(o, &samples[y * 16..y * 16 + 16]);
-            }
+            let start = self.mb_py as usize * w as usize + self.mb_px as usize;
+            Self::store_rows::<16>(&mut pic.luma, start, ys as usize * w as usize, samples, limit);
         } else {
             for y in 0..16 {
                 for x in 0..16 {
-                    self.set_luma(pic, x, y, samples[(y * 16 + x) as usize]);
+                    self.set_luma(pic, x, y, samples[(y * 16 + x) as usize].clamp(0, limit));
                 }
             }
         }
@@ -633,10 +659,11 @@ impl MbWriter {
         );
         if x0 >= 0 && y0 >= 0 && x0 + w as i32 <= cw && y0 + (h as i32 - 1) * ys < ch {
             let dst = if plane == 0 { &mut pic.cb } else { &mut pic.cr };
-            for y in 0..h {
-                let o = (y0 as usize + y * ys as usize) * cw as usize + x0 as usize;
-                dst.write_i32(o, &samples[y * w..y * w + w]);
-            }
+            let start = y0 as usize * cw as usize + x0 as usize;
+            let pitch = ys as usize * cw as usize;
+            // Only the 4:2:0 and 4:2:2 inter paths use this writer.
+            debug_assert_eq!(w, 8);
+            Self::store_rows::<8>(dst, start, pitch, &samples[..w * h], u16::MAX as i32);
         } else {
             for y in 0..h {
                 for x in 0..w {
@@ -991,43 +1018,6 @@ fn synth_mb_inter<R: RefPicProvider>(
 ) -> Result<(), ReconstructError> {
     let mb_px = job.mb_x as i32 * 16;
     let mb_py = job.mb_y as i32 * 16;
-    let mut pred_luma = [0i32; 256];
-    let (mbw_c, mbh_c) = chroma_mb_dims(chroma_array_type);
-    let mut pred_cb_store = [0i32; 256];
-    let mut pred_cr_store = [0i32; 256];
-    let n_c = (mbw_c as usize) * (mbh_c as usize);
-    let pred_cb = &mut pred_cb_store[..n_c];
-    let pred_cr = &mut pred_cr_store[..n_c];
-    let parts = &motion[job.parts.clone()];
-    let merged = (parts.len() > 1).then(|| coalesce_partitions(parts));
-    let parts = match &merged {
-        Some((m, n)) => &m[..*n],
-        None => parts,
-    };
-    for (part, mv_l0, mv_l1) in parts {
-        predict_partition(
-            part,
-            *mv_l0,
-            *mv_l1,
-            mb_px,
-            mb_py,
-            chroma_array_type,
-            bit_depth_y,
-            bit_depth_c,
-            slice_header,
-            pps,
-            ref_pics,
-            curr_poc,
-            // Only frame macroblocks take this path (MBAFF frames stay
-            // serial), so the field order counts are never consulted.
-            (curr_poc, curr_poc),
-            &mut pred_luma,
-            pred_cb,
-            pred_cr,
-            false,
-            None,
-        )?;
-    }
     let writer = MbWriter {
         mb_px: origin.0,
         mb_py: origin.1,
@@ -1038,24 +1028,42 @@ fn synth_mb_inter<R: RefPicProvider>(
         mb_is_top: true,
         chroma_array_type,
     };
-    inter_residual_write(
-        mb,
-        job.qp_y,
+    predict_mb(
+        &motion[job.parts.clone()],
+        mb_px,
+        mb_py,
         chroma_array_type,
         bit_depth_y,
         bit_depth_c,
-        0,
-        0,
         slice_header,
-        sps,
         pps,
-        &writer,
-        &mut pred_luma,
-        pred_cb,
-        pred_cr,
-        out,
+        ref_pics,
+        curr_poc,
+        // MBAFF frames stay serial; field order counts are not consulted here.
+        (curr_poc, curr_poc),
         false,
-        false,
+        None,
+        |y, cb, cr| {
+            inter_residual_write(
+                mb,
+                job.qp_y,
+                chroma_array_type,
+                bit_depth_y,
+                bit_depth_c,
+                0,
+                0,
+                slice_header,
+                sps,
+                pps,
+                &writer,
+                y,
+                cb,
+                cr,
+                out,
+                false,
+                false,
+            )
+        },
     )
 }
 
@@ -4998,17 +5006,6 @@ fn reconstruct_mb_inter<R: RefPicProvider>(
         }
     }
 
-    // -------- For each partition: MVpred, MV, MC, write prediction ---
-    // Luma prediction samples for the whole MB.
-    let mut pred_luma = [0i32; 256];
-    // Chroma prediction samples: sized per chroma MB dims.
-    let (mbw_c, mbh_c) = chroma_mb_dims(chroma_array_type);
-    let mut pred_cb_store = [0i32; 256];
-    let mut pred_cr_store = [0i32; 256];
-    let n_pred_c = (mbw_c as usize) * (mbh_c as usize);
-    let pred_cb_slice = &mut pred_cb_store[..n_pred_c];
-    let pred_cr_slice = &mut pred_cr_store[..n_pred_c];
-
     // §8.4.2.1 — field MBs in an MBAFF frame reference individual
     // FIELDS of the stored frames; parity of the current field MB is
     // its within-pair position (top MB = top field = even rows).
@@ -5061,77 +5058,60 @@ fn reconstruct_mb_inter<R: RefPicProvider>(
         }
         &derived_vec[..]
     };
-    let merged = (derived.len() > 1).then(|| coalesce_partitions(derived));
-    let to_predict = match &merged {
-        Some((m, n)) => &m[..*n],
-        None => derived,
-    };
-    for (part, mv_l0, mv_l1) in to_predict {
-        predict_partition(
-            part,
-            *mv_l0,
-            *mv_l1,
-            mb_px,
-            mb_py,
-            chroma_array_type,
-            bit_depth_y,
-            bit_depth_c,
-            slice_header,
-            pps,
-            ref_pics,
-            pic.pic_order_cnt,
-            (pic.top_field_order_cnt, pic.bottom_field_order_cnt),
-            &mut pred_luma,
-            pred_cb_slice,
-            pred_cr_slice,
-            inter_debug,
-            field_parity,
-        )?;
-    }
-
-    // -------- §8.6 SP residual path ---------------------------------
-    // P macroblock types in an SP slice (P_Skip included) never take
-    // the §8.5 sample-domain residual add: the prediction is forward-
-    // transformed, combined with the residual coefficients and
-    // re-quantised with QSY / QSC, then scaled back through §8.5.12
-    // (qP = QSY / QSC per eqs. 8-331 / 8-333). The output samples are
-    // Clip1(rij) — no second prediction add (eqs. 8-421 / 8-426).
-    if let Some(ctx) = sp_si {
-        return sp_reconstruct_inter_residual(
-            mb,
-            ctx,
-            qp_y,
-            bit_depth_y,
-            bit_depth_c,
-            sps,
-            pps,
-            &pred_luma,
-            pred_cb_slice,
-            pred_cr_slice,
-            &writer,
-            pic,
-            (mbaff_frame_flag && mb_field_decoding_flag) || slice_header.field_pic_flag,
-        );
-    }
-
-    inter_residual_write(
-        mb,
-        qp_y,
+    predict_mb(
+        derived,
+        mb_px,
+        mb_py,
         chroma_array_type,
         bit_depth_y,
         bit_depth_c,
-        mb_px,
-        mb_py,
         slice_header,
-        sps,
         pps,
-        &writer,
-        &mut pred_luma,
-        pred_cb_slice,
-        pred_cr_slice,
-        pic,
-        mbaff_frame_flag && mb_field_decoding_flag,
+        ref_pics,
+        pic.pic_order_cnt,
+        (pic.top_field_order_cnt, pic.bottom_field_order_cnt),
         inter_debug,
+        field_parity,
+        |y, cb, cr| {
+            // §8.6 — SP predictions are forward-transformed and re-quantised
+            // with QSY/QSC. They never take the §8.5 sample-domain add.
+            if let Some(ctx) = sp_si {
+                return sp_reconstruct_inter_residual(
+                    mb,
+                    ctx,
+                    qp_y,
+                    bit_depth_y,
+                    bit_depth_c,
+                    sps,
+                    pps,
+                    y,
+                    cb,
+                    cr,
+                    &writer,
+                    pic,
+                    field_parity.is_some() || slice_header.field_pic_flag,
+                );
+            }
+            inter_residual_write(
+                mb,
+                qp_y,
+                chroma_array_type,
+                bit_depth_y,
+                bit_depth_c,
+                mb_px,
+                mb_py,
+                slice_header,
+                sps,
+                pps,
+                &writer,
+                y,
+                cb,
+                cr,
+                pic,
+                field_parity.is_some(),
+                inter_debug,
+            )
+        },
     )
 }
 
@@ -5279,14 +5259,7 @@ fn inter_residual_write(
             }
         }
     }
-    // Clip1Y — an 8-bit plane's store saturates to 0..=255 itself.
-    if bit_depth_y > 8 {
-        let max_y = (1i32 << bit_depth_y) - 1;
-        for v in out.iter_mut() {
-            *v = (*v).max(0).min(max_y);
-        }
-    }
-    writer.write_luma_mb(pic, out);
+    writer.write_luma_mb(pic, out, bit_depth_y);
 
     // -------- Chroma residual + write --------------------------------
     if chroma_array_type == 1 || chroma_array_type == 2 {
@@ -5991,15 +5964,22 @@ struct PredBufs {
     chroma: [[i32; MAX_PARTITION_SAMPLES]; 4],
 }
 
-thread_local! {
-    static PRED_BUFS: std::cell::Cell<Option<Box<PredBufs>>> = const { std::cell::Cell::new(None) };
+struct MbPrediction {
+    partition: PredBufs,
+    y: [i32; 256],
+    cb: [i32; 256],
+    cr: [i32; 256],
 }
 
+thread_local! {
+    static PRED_BUFS: std::cell::Cell<Option<Box<MbPrediction>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Take the workspace once for all partitions, including the residual
+/// stage that consumes their samples. A reentrant provider gets its own.
 #[allow(clippy::too_many_arguments)]
-fn predict_partition<R: RefPicProvider>(
-    part: &InterPartition,
-    mv_l0: Mv,
-    mv_l1: Mv,
+fn predict_mb<R: RefPicProvider>(
+    parts: &[Motion],
     mb_px: i32,
     mb_py: i32,
     chroma_array_type: u32,
@@ -6010,46 +5990,75 @@ fn predict_partition<R: RefPicProvider>(
     ref_pics: &R,
     curr_poc: i32,
     curr_field_focs: (i32, i32),
-    pred_luma: &mut [i32; 256],
-    pred_cb: &mut [i32],
-    pred_cr: &mut [i32],
     inter_debug: bool,
     field_parity: Option<u8>,
+    finish: impl FnOnce(&mut [i32; 256], &[i32], &[i32]) -> Result<(), ReconstructError>,
 ) -> Result<(), ReconstructError> {
-    let mut bufs = PRED_BUFS.take().unwrap_or_else(|| {
-        Box::new(PredBufs {
-            l0: [0; MAX_PARTITION_SAMPLES],
-            l1: [0; MAX_PARTITION_SAMPLES],
-            chroma: [[0; MAX_PARTITION_SAMPLES]; 4],
+    let merged = (parts.len() > 1).then(|| coalesce_partitions(parts));
+    let parts = match &merged {
+        Some((m, n)) => &m[..*n],
+        None => parts,
+    };
+    let mut scratch = PRED_BUFS.take().unwrap_or_else(|| {
+        Box::new(MbPrediction {
+            partition: PredBufs {
+                l0: [0; MAX_PARTITION_SAMPLES],
+                l1: [0; MAX_PARTITION_SAMPLES],
+                chroma: [[0; MAX_PARTITION_SAMPLES]; 4],
+            },
+            y: [0; 256],
+            cb: [0; 256],
+            cr: [0; 256],
         })
     });
-    let res = predict_partition_with(
-        &mut bufs,
-        part,
-        mv_l0,
-        mv_l1,
-        mb_px,
-        mb_py,
-        chroma_array_type,
-        bit_depth_y,
-        bit_depth_c,
-        slice_header,
-        pps,
-        ref_pics,
-        curr_poc,
-        curr_field_focs,
-        pred_luma,
-        pred_cb,
-        pred_cr,
-        inter_debug,
-        field_parity,
-    );
-    PRED_BUFS.set(Some(bufs));
-    res
+    let MbPrediction {
+        partition,
+        y,
+        cb,
+        cr,
+    } = &mut *scratch;
+    let (cw, ch) = chroma_mb_dims(chroma_array_type);
+    let n = (cw * ch) as usize;
+    let (cb, cr) = (&mut cb[..n], &mut cr[..n]);
+    // A full partition overwrites every active sample, including the
+    // zero-list fallback. Do not assume split or damaged input covers it.
+    if !matches!(parts, [(p, _, _)] if (p.x, p.y, p.w, p.h) == (0, 0, 16, 16)) {
+        y.fill(0);
+        cb.fill(0);
+        cr.fill(0);
+    }
+    let result = parts
+        .iter()
+        .try_for_each(|(part, mv_l0, mv_l1)| {
+            predict_partition(
+                partition,
+                part,
+                *mv_l0,
+                *mv_l1,
+                mb_px,
+                mb_py,
+                chroma_array_type,
+                bit_depth_y,
+                bit_depth_c,
+                slice_header,
+                pps,
+                ref_pics,
+                curr_poc,
+                curr_field_focs,
+                y,
+                cb,
+                cr,
+                inter_debug,
+                field_parity,
+            )
+        })
+        .and_then(|()| finish(y, cb, cr));
+    PRED_BUFS.set(Some(scratch));
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
-fn predict_partition_with<R: RefPicProvider>(
+fn predict_partition<R: RefPicProvider>(
     bufs: &mut PredBufs,
     part: &InterPartition,
     mv_l0: Mv,
@@ -15602,6 +15611,51 @@ mod tests {
     }
 
     #[test]
+    fn prediction_reuse_does_not_expose_samples_from_a_previous_mb() {
+        let mut store = RefPicStore::new();
+        store.insert(0, make_ref_pic(16, 16, |_, _| 241));
+        store.set_list_0(vec![0]);
+        let full = InterPartition {
+            ref_idx_l0: 0,
+            ..Default::default()
+        };
+        for (part, rows) in [
+            (full, 16),
+            (InterPartition { h: 8, ..full }, 8),
+            (full, 16),
+            (InterPartition::default(), 0),
+        ] {
+            predict_mb(
+                &[(part, Mv::new(0, 0), Mv::new(0, 0))],
+                0,
+                0,
+                1,
+                8,
+                8,
+                &make_p_slice_header(),
+                &make_pps(),
+                &store,
+                0,
+                (0, 0),
+                false,
+                None,
+                |y, cb, cr| {
+                    for (plane, end, value) in [
+                        (&y[..], rows * 16, 241),
+                        (cb, rows * 4, 128),
+                        (cr, rows * 4, 128),
+                    ] {
+                        assert!(plane[..end].iter().all(|&v| v == value));
+                        assert!(plane[end..].iter().all(|&v| v == 0));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn p_l0_16x16_zero_mv_copies_reference_plane() {
         // With MV = (0, 0), MVD = (0, 0), ref_idx = 0, the predicted
         // MB equals the corresponding 16x16 region of the reference
@@ -16727,6 +16781,37 @@ mod tests {
     /// eq. (6-10) coordinates `(pair_px, pair_py)` and
     /// `(pair_px, pair_py + 2)`, and the bottom-of-pair MB's (0, 0)
     /// samples land at `(pair_px, pair_py + 1)`.
+    #[test]
+    fn inter_row_store_clips_luma_and_interleaves_both_chroma_shapes() {
+        let grid = MbGrid::new(2, 2);
+        let samples: [i32; 256] = core::array::from_fn(|i| [-100, 123, 650, 80_000][i % 4]);
+        for depth in [8, 10, 14] {
+            for chroma in [1, 2] {
+                let writer = MbWriter::new(&grid, 3, 16, 1, true, true, chroma);
+                let mut expected = Picture::new(32, 32, chroma, depth, depth);
+                let mut got = Picture::new(32, 32, chroma, depth, depth);
+                writer.write_luma_mb(&mut got, &samples, depth);
+                for y in 0..16 {
+                    for x in 0..16 {
+                        let v = samples[(y * 16 + x) as usize].clamp(0, (1 << depth) - 1);
+                        writer.set_luma(&mut expected, x, y, v);
+                    }
+                }
+                let h = if chroma == 1 { 8 } else { 16 };
+                writer.write_chroma_mb(&mut got, 0, &samples, 8, h);
+                writer.write_chroma_mb(&mut got, 1, &samples[3..], 8, h);
+                for i in 0..8 * h {
+                    let (x, y) = ((i % 8) as i32, (i / 8) as i32);
+                    writer.set_cb(&mut expected, x, y, samples[i]);
+                    writer.set_cr(&mut expected, x, y, samples[i + 3]);
+                }
+                assert_eq!(got.luma, expected.luma);
+                assert_eq!(got.cb, expected.cb);
+                assert_eq!(got.cr, expected.cr);
+            }
+        }
+    }
+
     #[test]
     fn mbaff_field_mb_writer_places_samples_per_eq_6_10() {
         // Single MB column, single pair row — two MBs.
