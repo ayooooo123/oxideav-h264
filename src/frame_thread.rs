@@ -25,11 +25,15 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use oxideav_core::VideoFrame;
+use crate::h264_decoder::DisplayFrame;
 
 use crate::mc::PlaneSrc;
 use crate::picture::MotionGrids;
 use crate::sample_plane::Samples;
+
+/// The output may outlive the decoder. Share sample storage only;
+/// retaining `SharedPlanes` here would form a cycle with `output`.
+pub(crate) type Bands = Arc<[OnceLock<Samples>]>;
 
 /// The sample planes of a picture being reconstructed on the worker
 /// pool, published one macroblock row (16 luma rows, `MbHeightC`
@@ -42,14 +46,14 @@ pub struct SharedPlanes {
     chroma_height: usize,
     /// Chroma rows per macroblock row (0 for monochrome).
     chroma_band_rows: usize,
-    luma: Vec<OnceLock<Samples>>,
-    cb: Vec<OnceLock<Samples>>,
-    cr: Vec<OnceLock<Samples>>,
+    luma: Bands,
+    cb: Bands,
+    cr: Bands,
     /// Number of bands published, or `usize::MAX` once the job failed.
     progress: Mutex<usize>,
     cond: Condvar,
     /// The §C.4 output frame, set when the whole picture is done.
-    output: Mutex<Option<VideoFrame>>,
+    output: Mutex<Option<DisplayFrame>>,
     done: OnceLock<bool>,
     /// The picture's §8.4.1 motion, set once the job derived it (the
     /// co-located motion of later B slices).
@@ -66,7 +70,7 @@ impl SharedPlanes {
         chroma_band_rows: usize,
     ) -> Self {
         let bands = if is_reference { height.div_ceil(16) } else { 0 };
-        let mk = || (0..bands).map(|_| OnceLock::new()).collect::<Vec<_>>();
+        let mk = || (0..bands).map(|_| OnceLock::new()).collect::<Bands>();
         Self {
             width,
             height,
@@ -109,6 +113,14 @@ impl SharedPlanes {
     /// Number of macroblock-row bands.
     pub(crate) fn bands(&self) -> usize {
         self.luma.len()
+    }
+
+    pub(crate) fn output_bands(&self, plane: usize) -> (&Bands, usize) {
+        match plane {
+            0 => (&self.luma, 16),
+            1 => (&self.cb, self.chroma_band_rows),
+            _ => (&self.cr, self.chroma_band_rows),
+        }
     }
 
     /// The luma plane (every band read must be published).
@@ -177,8 +189,8 @@ impl SharedPlanes {
     }
 
     /// Store the finished output frame and mark the picture done.
-    pub(crate) fn finish(&self, frame: Option<VideoFrame>) {
-        *self.output.lock().unwrap_or_else(|e| e.into_inner()) = frame;
+    pub(crate) fn finish(&self, frame: DisplayFrame) {
+        *self.output.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
         let _ = self.done.set(true);
         let _g = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         self.cond.notify_all();
@@ -201,7 +213,7 @@ impl SharedPlanes {
     }
 
     /// Take the output frame (after [`Self::wait_done`]).
-    pub(crate) fn take_output(&self) -> Option<VideoFrame> {
+    pub(crate) fn take_output(&self) -> Option<DisplayFrame> {
         self.output.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
