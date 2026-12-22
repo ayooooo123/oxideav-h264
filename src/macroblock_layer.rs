@@ -3027,9 +3027,17 @@ pub fn parse_macroblock_dp(
     }
 
     // ---------------------------------------------------------------
-    // §7.3.5.3 — residual(). CABAC path is simplified (per-block decode
-    // with neighbour CBF set conservatively to None).
+    // §7.3.5.3 — each signalled 8×8 group stores four 16-coefficient
+    // records, including for an 8×8 transform. Size them once before
+    // either entropy walker appends the blocks.
     // ---------------------------------------------------------------
+    let luma_blocks = 4 * cbp_luma.count_ones() as usize;
+    let chroma_blocks = match (entropy.chroma_array_type, cbp_chroma) {
+        (1, 2) => 4,
+        (2, 2) => 8,
+        _ => 0,
+    };
+    let full_chroma = if entropy.chroma_array_type == 3 { luma_blocks } else { 0 };
     let mut out = Macroblock {
         mb_type: mb_type.clone(),
         mb_type_raw,
@@ -3039,14 +3047,14 @@ pub fn parse_macroblock_dp(
         coded_block_pattern: cbp_total,
         transform_size_8x8_flag,
         mb_qp_delta,
-        residual_luma: Vec::new(),
+        residual_luma: Vec::with_capacity(luma_blocks),
         residual_luma_dc: None,
         residual_chroma_dc_cb: Vec::new(),
         residual_chroma_dc_cr: Vec::new(),
-        residual_chroma_ac_cb: Vec::new(),
-        residual_chroma_ac_cr: Vec::new(),
-        residual_cb_luma_like: Vec::new(),
-        residual_cr_luma_like: Vec::new(),
+        residual_chroma_ac_cb: Vec::with_capacity(chroma_blocks),
+        residual_chroma_ac_cr: Vec::with_capacity(chroma_blocks),
+        residual_cb_luma_like: Vec::with_capacity(full_chroma),
+        residual_cr_luma_like: Vec::with_capacity(full_chroma),
         residual_cb_16x16_dc: None,
         residual_cr_16x16_dc: None,
         is_skip: false,
