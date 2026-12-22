@@ -3,9 +3,9 @@
 //!
 //! The motion-compensation kernels used by the reconstruction path.
 //! Each kernel first gathers the integer samples a block can touch —
-//! for a `w`x`h` luma block the `(w + 5)`x`(h + 5)` neighbourhood of
-//! eqs. 8-239 / 8-240 (Table 8-11 reaches 2 samples left / above and 3
-//! right / below), for chroma the `(w + 1)`x`(h + 1)` neighbourhood of
+//! for luma, the block plus 2 samples before and 3 after on each
+//! fractional axis (eqs. 8-239 / 8-240, Table 8-11), for chroma
+//! the `(w + 1)`x`(h + 1)` neighbourhood of
 //! eqs. 8-262..8-269 — with the spec's `Clip3` coordinate clamping
 //! applied while gathering. The filters (eqs. 8-241..8-261 and 8-270)
 //! then run on the window without any further bounds handling, so the
@@ -171,6 +171,7 @@ fn gather_flat<S: Sample>(
             4 => rows::<4, S>(d, base, stride, wh, out, ostride),
             8 => rows::<8, S>(d, base, stride, wh, out, ostride),
             9 => rows::<9, S>(d, base, stride, wh, out, ostride),
+            13 => rows::<13, S>(d, base, stride, wh, out, ostride),
             16 => rows::<16, S>(d, base, stride, wh, out, ostride),
             17 => rows::<17, S>(d, base, stride, wh, out, ostride),
             21 => rows::<21, S>(d, base, stride, wh, out, ostride),
@@ -278,21 +279,40 @@ pub(crate) fn luma(
         gather(src, int_x, int_y, w, h, dst, dst_stride);
         return;
     }
-    let ws = w + 5;
-    let mut win = [0i32; WIN * WIN];
-    gather(src, int_x - 2, int_y - 2, ws, h + 5, &mut win, ws);
-    // The NEON / WASM SIMD kernels run on the gathered window: the
-    // block sits at (2, 2) of it with every filter tap inside.
+    let (ox, ws) = if x_frac == 0 { (0, w) } else { (2, w + 5) };
+    let (oy, wh) = if y_frac == 0 { (0, h) } else { (2, h + 5) };
+    // Size the clear for 4x4, 8x8, one-axis 16x16 or the full two-axis window.
+    let (mut small, mut medium, mut large, mut full);
+    let win: &mut [i32] = match ws * wh {
+        ..=81 => {
+            small = [0; 9 * 9];
+            &mut small
+        }
+        82..=169 => {
+            medium = [0; 13 * 13];
+            &mut medium
+        }
+        170..=336 => {
+            large = [0; 16 * WIN];
+            &mut large
+        }
+        _ => {
+            full = [0; WIN * WIN];
+            &mut full
+        }
+    };
+    gather(src, int_x - ox, int_y - oy, ws, wh, win, ws);
+    // Keep the entire six-tap footprint inside for chunked's direct loads.
     if w.is_multiple_of(4) && h.is_multiple_of(4) {
         let bit_depth = (max_v as u32 + 1).trailing_zeros();
         if matches!(bit_depth, 8..=14)
             && crate::simd::chunked::interpolate_luma(
-                &win,
+                win,
                 ws,
                 ws,
-                h + 5,
-                2,
-                2,
+                wh,
+                ox,
+                oy,
                 x_frac,
                 y_frac,
                 w as u32,
@@ -306,8 +326,7 @@ pub(crate) fn luma(
             return;
         }
     }
-    // G at (x, y) of the block is win[(y + 2) * ws + x + 2].
-    let g = |x: usize, y: usize| win[(y + 2) * ws + x + 2];
+    let g = |x: usize, y: usize| win[(y + oy as usize) * ws + x + ox as usize];
     // eq. 8-241 — b1 at (x, y + dy) (dy = 0: b, dy = 1: s).
     let b1 = |x: usize, yy: usize| {
         let r = &win[yy * ws + x..yy * ws + x + 6];
@@ -333,7 +352,7 @@ pub(crate) fn luma(
             for y in 0..h {
                 let drow = &mut dst[y * dst_stride..y * dst_stride + w];
                 for (x, d) in drow.iter_mut().enumerate() {
-                    let b = half(b1(x, y + 2));
+                    let b = half(b1(x, y));
                     *d = match x_frac {
                         1 => (g(x, y) + b + 1) >> 1,
                         2 => b,
@@ -347,7 +366,7 @@ pub(crate) fn luma(
             for y in 0..h {
                 let drow = &mut dst[y * dst_stride..y * dst_stride + w];
                 for (x, d) in drow.iter_mut().enumerate() {
-                    let hh = half(h1(x + 2, y));
+                    let hh = half(h1(x, y));
                     *d = match y_frac {
                         1 => (g(x, y) + hh + 1) >> 1,
                         2 => hh,
@@ -494,6 +513,69 @@ mod tests {
                 ((s >> 16) & 0xFF) as i32
             })
             .collect()
+    }
+
+    #[test]
+    fn luma_matches_scalar_on_fields_and_bands() {
+        let (pw, ph) = (23, 21);
+        let stride = 2 * pw;
+        let samples = plane(stride, ph, 31);
+        for depth in [8, 10, 12, 14] {
+            let max_v = (1 << depth) - 1;
+            let data: Vec<_> = samples.iter().map(|v| v * max_v / 255).collect();
+            let stored = Samples::from_i32(&data, depth);
+            let packed: Vec<_> = data
+                .chunks_exact(stride)
+                .flat_map(|r| &r[..pw])
+                .copied()
+                .collect();
+            let bands: Vec<_> = packed
+                .chunks(4 * pw)
+                .map(|b| OnceLock::from(Samples::from_i32(b, depth)))
+                .collect();
+            let sources = [
+                PlaneSrc::Flat {
+                    data: stored.as_ref(),
+                    stride,
+                    width: pw,
+                    height: ph,
+                },
+                PlaneSrc::Banded {
+                    bands: &bands,
+                    band_rows: 4,
+                    width: pw,
+                    height: ph,
+                },
+            ];
+            for (ix, iy) in [(-3, -1), (3, 2), (20, 19)] {
+                for xf in 0..4 {
+                    for yf in 0..4 {
+                        // The scalar API requires multiples of four. Crop its prediction
+                        // to also exercise mc::luma's non-chunked fallback.
+                        let mut scalar = [0; 16 * 16];
+                        crate::inter_pred::interpolate_luma(
+                            &data, stride, pw, ph, ix, iy, xf, yf, 16, 16, depth, &mut scalar, 16,
+                        )
+                        .unwrap();
+                        for (w, h) in [(3, 5), (4, 4), (8, 8), (16, 8), (16, 16)] {
+                            let mut expected = [-1; 19 * 16];
+                            for y in 0..h {
+                                expected[y * 19..y * 19 + w]
+                                    .copy_from_slice(&scalar[y * 16..y * 16 + w]);
+                            }
+                            for src in &sources {
+                                let mut actual = [-1; 19 * 16];
+                                luma(src, ix, iy, xf, yf, w, h, max_v, &mut actual, 19);
+                                assert_eq!(
+                                    actual, expected,
+                                    "{depth}-bit {w}x{h} at ({ix},{iy}) frac ({xf},{yf})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The window kernels equal the reference per-sample clamped
