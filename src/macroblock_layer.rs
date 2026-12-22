@@ -64,12 +64,17 @@ use crate::sps::Sps;
 // We resolve each env var **once** on first access via `OnceLock` and
 // thereafter return the cached boolean / parsed value.
 
+pub(crate) fn trace_mb_addresses() -> bool {
+    dbg_general_enabled() || dbg_mbtype_trace_enabled() || dbg_mb_trace_target().is_some()
+}
+
 #[inline(always)]
 fn dbg_general_enabled() -> bool {
     #[cfg(debug_assertions)]
     {
         use std::sync::LazyLock;
-        static CACHED: LazyLock<bool> = LazyLock::new(|| std::env::var("OXIDEAV_H264_DEBUG").is_ok());
+        static CACHED: LazyLock<bool> =
+            LazyLock::new(|| std::env::var("OXIDEAV_H264_DEBUG").is_ok());
         return *CACHED;
     }
     #[cfg(not(debug_assertions))]
@@ -81,7 +86,8 @@ fn dbg_mbtype_trace_enabled() -> bool {
     #[cfg(debug_assertions)]
     {
         use std::sync::LazyLock;
-        static CACHED: LazyLock<bool> = LazyLock::new(|| std::env::var_os("OXIDEAV_H264_MBTYPE_TRACE").is_some());
+        static CACHED: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("OXIDEAV_H264_MBTYPE_TRACE").is_some());
         return *CACHED;
     }
     #[cfg(not(debug_assertions))]

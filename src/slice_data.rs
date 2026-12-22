@@ -237,6 +237,37 @@ fn skip_trace_enabled() -> bool {
     false
 }
 
+/// Raster CABAC only reads the current and preceding rows. Use four
+/// rows so that one copy of a completed row serves three new ones.
+/// MBAFF, slice groups and absolute-address tracing use the full grid.
+fn cabac_grid(width: u32, height: u32, mbaff: bool, grouped: bool) -> CabacNeighbourGrid {
+    let rows = if mbaff || grouped || crate::macroblock_layer::trace_mb_addresses() {
+        height
+    } else {
+        height.min(4)
+    };
+    CabacNeighbourGrid::new_mbaff(width, rows, mbaff)
+}
+
+/// Translate the entropy walk only. Slice syntax, errors and the
+/// reconstructed macroblocks keep their original picture addresses.
+#[inline]
+fn cabac_address(grid: &mut CabacNeighbourGrid, base: &mut u32, addr: u32, size: u32) -> u32 {
+    let len = grid.mbs.len();
+    if (addr - *base) as usize >= len && addr < size {
+        let w = grid.width_in_mbs;
+        // A slice may start anywhere. For a first MB outside the initial
+        // window the copied row is still entirely unavailable.
+        *base = (addr / w - 1) * w;
+        grid.mbs.copy_within(len - w as usize.., 0);
+        // Do not expose extra slots to a malformed run past the picture.
+        grid.mbs.truncate((size - *base) as usize);
+        grid.height_in_mbs = grid.mbs.len() as u32 / w;
+        grid.mbs[w as usize..].fill(Default::default());
+    }
+    addr - *base
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_slice_data_impl(
     rbsp: &[u8],
@@ -358,8 +389,11 @@ fn parse_slice_data_impl(
         // §9.3.3.1.1.9 — CABAC residual neighbour grid; populated per MB
         // as the walker steps, and consulted when deriving `ctxIdxInc`
         // for coded_block_flag / ref_idx / mvd on subsequent MBs.
-        let mut cabac_nb = CabacNeighbourGrid::new_mbaff(pic_w_mbs, pic_h_mbs, mbaff_frame_flag);
+        let mut cabac_nb = cabac_grid(pic_w_mbs, pic_h_mbs, mbaff_frame_flag, mb_map.is_some());
+        let mut grid_base = 0;
         loop {
+            let grid_addr =
+                cabac_address(&mut cabac_nb, &mut grid_base, curr_mb_addr, pic_size_in_mbs);
             // Debug marker for bin-level trace: emit a MB-boundary line
             // (gated on OXIDEAV_H264_BIN_TRACE) so downstream tooling can
             // slice the bin trace into MB segments.
@@ -386,7 +420,7 @@ fn parse_slice_data_impl(
             if mbaff_frame_flag {
                 let eff = pending_pair_flag
                     .unwrap_or_else(|| infer_pair_field_flag(&cabac_nb, curr_mb_addr, pic_w_mbs));
-                if let Some(slot) = cabac_nb.mbs.get_mut(curr_mb_addr as usize) {
+                if let Some(slot) = cabac_nb.mbs.get_mut(grid_addr as usize) {
                     slot.mb_field_decoding_flag = eff;
                 }
             }
@@ -400,7 +434,7 @@ fn parse_slice_data_impl(
             // rebuilds below once we know the MB is not skipped.
             let mut skip_nctx = NeighbourCtx::default();
             let (skip_a_addr, skip_b_addr) =
-                cabac_nb.neighbour_mb_addrs_mbaff(curr_mb_addr, mbaff_frame_flag);
+                cabac_nb.neighbour_mb_addrs_mbaff(grid_addr, mbaff_frame_flag);
             if let Some(a) = skip_a_addr
                 && let Some(info) = cabac_nb.mbs.get(a as usize)
                 && info.available
@@ -458,7 +492,7 @@ fn parse_slice_data_impl(
                     // into the CABAC neighbour grid so subsequent MBs see
                     // the correct condTermFlag for mb_skip_flag and
                     // downstream syntax elements.
-                    if let Some(slot) = cabac_nb.mbs.get_mut(curr_mb_addr as usize) {
+                    if let Some(slot) = cabac_nb.mbs.get_mut(grid_addr as usize) {
                         slot.available = true;
                         slot.is_skip = true;
                         slot.is_intra = false;
@@ -538,7 +572,7 @@ fn parse_slice_data_impl(
                     // currMbFrameFlag (the loop-top stamp used the
                     // §7.4.4 inference, which the decoded bit may
                     // contradict).
-                    if let Some(slot) = cabac_nb.mbs.get_mut(curr_mb_addr as usize) {
+                    if let Some(slot) = cabac_nb.mbs.get_mut(grid_addr as usize) {
                         slot.mb_field_decoding_flag = flag;
                     }
                     // Retroactively patch the top MB of this pair if
@@ -563,7 +597,7 @@ fn parse_slice_data_impl(
                 // (same row, x-1), B = above (row above, same x).
                 let mut nctx = NeighbourCtx::default();
                 let (a_addr, b_addr) =
-                    cabac_nb.neighbour_mb_addrs_mbaff(curr_mb_addr, mbaff_frame_flag);
+                    cabac_nb.neighbour_mb_addrs_mbaff(grid_addr, mbaff_frame_flag);
                 if let Some(a) = a_addr
                     && let Some(info) = cabac_nb.mbs.get(a as usize)
                     && info.available
@@ -634,7 +668,7 @@ fn parse_slice_data_impl(
                     chroma_array_type,
                     transform_8x8_mode_flag: pps.transform_8x8_mode_flag(),
                     cavlc_nc: None,
-                    current_mb_addr: curr_mb_addr,
+                    current_mb_addr: grid_addr,
                     constrained_intra_pred_flag: pps.constrained_intra_pred_flag,
                     num_ref_idx_l0_active_minus1: slice_header.num_ref_idx_l0_active_minus1,
                     num_ref_idx_l1_active_minus1: slice_header.num_ref_idx_l1_active_minus1,
@@ -750,7 +784,7 @@ fn parse_slice_data_impl(
                         // subsequent MBs see its availability + I_PCM
                         // classification (§9.3.3.1.1.* — I_PCM has
                         // specific condTerm rules, e.g. all CBFs = 1).
-                        if let Some(slot) = cabac_nb.mbs.get_mut(curr_mb_addr as usize) {
+                        if let Some(slot) = cabac_nb.mbs.get_mut(grid_addr as usize) {
                             slot.available = true;
                             slot.is_intra = true;
                             slot.is_i_pcm = true;
@@ -828,7 +862,7 @@ fn parse_slice_data_impl(
                 // `available = true` for coded MBs; I_PCM / skip paths
                 // populate this field in their own slot-update blocks
                 // above.
-                if let Some(slot) = cabac_nb.mbs.get_mut(curr_mb_addr as usize) {
+                if let Some(slot) = cabac_nb.mbs.get_mut(grid_addr as usize) {
                     slot.mb_field_decoding_flag = flag;
                 }
                 if mbaff_frame_flag && curr_mb_addr % 2 == 1 {
@@ -1410,6 +1444,82 @@ mod tests {
         assert!(sd.macroblocks[2].is_skip);
         assert!(!sd.macroblocks[3].is_skip);
         assert_eq!(sd.macroblocks[3].mb_type, MbType::INxN);
+    }
+
+    #[test]
+    fn cabac_window_preserves_neighbours_at_slice_and_picture_edges() {
+        for w in [1u32, 7, 40] {
+            let h = 15;
+            for first in [0, 3 * w - 1, 10 * w + w / 2, w * h - 1] {
+                let mut full = CabacNeighbourGrid::new(w, h);
+                let mut window = cabac_grid(w, h, false, false);
+                let mut base = 0;
+                for addr in first..(h + 2) * w {
+                    let local = cabac_address(&mut window, &mut base, addr, w * h);
+                    let nearby = |grid: &CabacNeighbourGrid, i: u32| {
+                        let (a, b) = grid.neighbour_mb_addrs(i);
+                        [a, b, Some(i)].map(|n| {
+                            n.and_then(|key| grid.mbs.get(key as usize))
+                                .map(|cell| (cell.available, cell.mvd_l0_x[0]))
+                        })
+                    };
+                    assert_eq!(
+                        nearby(&window, local),
+                        nearby(&full, addr),
+                        "first={first} w={w} addr={addr}"
+                    );
+                    if addr < w * h {
+                        for slot in [
+                            &mut window.mbs[local as usize],
+                            &mut full.mbs[addr as usize],
+                        ] {
+                            slot.available = true;
+                            slot.mvd_l0_x[0] = addr as i16;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_cabac_slices_keep_444_contexts_even_when_the_first_address_is_invalid() {
+        use crate::cabac_ctx::BlockType;
+        use crate::macroblock_layer::{CabacMbNeighbourInfo, cabac_cbf_cond_terms};
+
+        let (w, h) = (7u32, 15u32);
+        for first in [3, 31, 98, 105, 106] {
+            let mut full = CabacNeighbourGrid::new(w, h);
+            let mut window = cabac_grid(w, h, false, false);
+            let mut base = 0;
+            for addr in first..(h + 1) * w {
+                let local = cabac_address(&mut window, &mut base, addr, w * h);
+                let here = CabacMbNeighbourInfo::default();
+                for (ty, cr) in [(BlockType::CbLuma4x4, false), (BlockType::CrLuma4x4, true)] {
+                    for idx in [0, 1, 2, 4, 8] {
+                        let terms = |g: &CabacNeighbourGrid, a| {
+                            cabac_cbf_cond_terms(g, a, &here, true, ty, idx, cr, 3)
+                        };
+                        assert_eq!(
+                            terms(&window, local),
+                            terms(&full, addr),
+                            "first={first} addr={addr}"
+                        );
+                    }
+                }
+                if addr < w * h {
+                    for slot in [
+                        &mut window.mbs[local as usize],
+                        &mut full.mbs[addr as usize],
+                    ] {
+                        slot.available = true;
+                        slot.coded_block_pattern_luma = 15;
+                        slot.cbf_cb_luma_4x4.fill(addr % 2 == 0);
+                        slot.cbf_cr_luma_4x4.fill(addr % 2 != 0);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
