@@ -12519,16 +12519,12 @@ fn deblock_chroma_mb_frame(
             continue;
         };
         let lines = if horizontal { 8 } else { mbh_c as usize };
-        let mut bs = [0i32; EDGE_LINES];
-        for (k, b) in bs.iter_mut().enumerate().take(lines) {
-            // The luma segment of chroma line k (SubWidthC = 2 across
-            // a horizontal edge, SubHeightC down a vertical one).
-            let seg = if horizontal {
-                k / 2
-            } else {
-                k * sub_h as usize / 4
-            } as i32;
-            let recorded = luma_bs[luma_bs_index(0, 0, 0, horizontal, luma_edge, seg)];
+        // The four luma segments each cover two chroma samples, or four
+        // along a vertical 4:2:2 edge. Resolve a missing bS only once.
+        let mut strengths = [0i32; 4];
+        let start = luma_bs_index(0, 0, 0, horizontal, luma_edge, 0);
+        for (seg, b) in strengths.iter_mut().enumerate() {
+            let recorded = luma_bs[start + seg];
             *b = if recorded != BS_NOT_DERIVED {
                 recorded as i32
             } else if off != 0 {
@@ -12553,7 +12549,7 @@ fn deblock_chroma_mb_frame(
                 0
             };
         }
-        if bs.iter().all(|&b| b == 0) {
+        if strengths == [0; 4] {
             continue;
         }
         let (q0, across, along) = if horizontal {
@@ -12561,24 +12557,19 @@ fn deblock_chroma_mb_frame(
         } else {
             (y0 * stride + x0 + off as usize, 1, stride)
         };
-        // Both chroma planes, each with its own QPC (§8.7.2.2).
-        for (plane, &qp_offset) in qp_offsets.iter().enumerate() {
-            let qp_avg = chroma_qp_avg(p_info.qp_y, q_info.qp_y, qp_offset, qp_bd_offset_c);
-            let Some((alpha, beta, index_a)) =
-                edge_alpha_beta(qp_avg, alpha_off, beta_off, bit_depth)
-            else {
-                continue;
-            };
-            let buf = if plane == 0 { &mut pic.cb } else { &mut pic.cr };
+        let thresholds = |offset| {
+            let qp = chroma_qp_avg(p_info.qp_y, q_info.qp_y, offset, qp_bd_offset_c);
+            let (alpha, beta, index) = edge_alpha_beta(qp, alpha_off, beta_off, bit_depth)?;
+            Some((alpha, beta, tc0_lanes(&strengths, index, bit_depth)))
+        };
+        let cb = thresholds(qp_offsets[0]);
+        let cr = if qp_offsets[1] == qp_offsets[0] { cb } else { thresholds(qp_offsets[1]) };
+        for (buf, params) in [(&mut pic.cb, cb), (&mut pic.cr, cr)] {
+            let Some((alpha, beta, tc)) = params else { continue };
             if lines == 8 {
-                let bs8: [i32; 8] = std::array::from_fn(|k| bs[k]);
-                chroma_edge_lines(
-                    buf, &bs8, index_a, alpha, beta, bit_depth, max, q0, across, along,
-                );
+                chroma_edge_lines::<8>(buf, strengths, tc, alpha, beta, max, q0, across, along);
             } else {
-                chroma_edge_lines(
-                    buf, &bs, index_a, alpha, beta, bit_depth, max, q0, across, along,
-                );
+                chroma_edge_lines::<16>(buf, strengths, tc, alpha, beta, max, q0, across, along);
             }
         }
     }
@@ -12590,27 +12581,27 @@ fn deblock_chroma_mb_frame(
 #[inline]
 fn chroma_edge_lines<const N: usize>(
     buf: &mut Samples,
-    bs: &[i32; N],
-    index_a: i32,
+    strengths: [i32; 4],
+    tc: [i32; 4],
     alpha: i32,
     beta: i32,
-    bit_depth: u32,
     max: i32,
     q0: usize,
     across: usize,
     along: usize,
 ) {
-    let tc0 = tc0_lanes(bs, index_a, bit_depth);
+    let bs = std::array::from_fn(|k| strengths[k / (N / 4)]);
+    let tc0 = std::array::from_fn(|k| tc[k / (N / 4)]);
     let mut e = EdgeLines::<N>::new();
     match buf {
         Samples::U8(v) => {
             e.load(v, q0, across, along, N, 2);
-            filter_lines_chroma(&mut e, bs, &tc0, alpha, beta, max);
+            filter_lines_chroma(&mut e, &bs, &tc0, alpha, beta, max);
             e.store(v, q0, across, along, N, 1);
         }
         Samples::U16(v) => {
             e.load(v, q0, across, along, N, 2);
-            filter_lines_chroma(&mut e, bs, &tc0, alpha, beta, max);
+            filter_lines_chroma(&mut e, &bs, &tc0, alpha, beta, max);
             e.store(v, q0, across, along, N, 1);
         }
     }
@@ -15282,6 +15273,69 @@ mod tests {
         assert_eq!(m[8], 13, "idx 2 → c10");
         assert_eq!(m[8 + 2], 17, "idx 7 → c12");
         assert_eq!(m[7 * 8 + 7], 77, "idx 63 → c77");
+    }
+
+    #[test]
+    fn paired_chroma_matches_each_segment_with_shared_or_distinct_offsets() {
+        let mut grid = MbGrid::new(2, 2);
+        for (mb, qp) in grid.info.iter_mut().zip([30, 25, 42, 36]) {
+            mb.available = true;
+            mb.qp_y = qp;
+            mb.is_intra = true;
+        }
+        for depth in [8, 10, 12, 14] {
+            for kind in [1, 2] {
+                let sub_h = if kind == 1 { 2 } else { 1 };
+                let h = 16 / sub_h;
+                for offsets in [[0, 0], [-12, 11], [10, -11]] {
+                    let mut got = Picture::new(32, 32, kind, depth, depth);
+                    for y in 0..2 * h {
+                        for x in 0..16 {
+                            let v = (60 + 5 * (x / 4) + 7 * (y / 4) + (x + y) % 3) << (depth - 8);
+                            got.set_cb(x, y, v);
+                            got.set_cr(x, y, (1 << depth) - 1 - v);
+                        }
+                    }
+                    let mut want = Picture::new(32, 32, kind, depth, depth);
+                    want.cb = got.cb.clone();
+                    want.cr = got.cr.clone();
+                    let mut record = [0; 32];
+                    for horizontal in [false, true] {
+                        let span = if horizontal { h } else { 8 };
+                        for off in (0..span).step_by(4) {
+                            let p = if off != 0 { 36 } else if horizontal { 25 } else { 42 };
+                            for seg in 0..4 {
+                                let coded = if off == 0 {
+                                    [0, 4, 1, 2][seg as usize]
+                                } else {
+                                    [2, BS_NOT_DERIVED, 0, 1][seg as usize]
+                                };
+                                let edge = off * if horizontal { sub_h } else { 2 } / 4;
+                                record[luma_bs_index(0, 0, 0, horizontal, edge, seg)] = coded;
+                                let b = if coded == BS_NOT_DERIVED { 3 } else { coded };
+                                for (plane, &offset) in offsets.iter().enumerate() {
+                                    let qp = chroma_qp_avg(p, 36, offset, qp_bd_offset(depth - 8));
+                                    if horizontal {
+                                        filter_chroma_horizontal_cols(
+                                            &mut want, plane as u8, 8 + seg * 2, h + off, 2, b, qp, 2, -2, depth,
+                                        );
+                                    } else {
+                                        filter_chroma_vertical_rows(
+                                            &mut want, plane as u8, 8 + off, h + seg * h / 4, h / 4, b, qp, 2, -2, depth,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    assert_ne!(got.cb, want.cb);
+                    assert_ne!(got.cr, want.cr);
+                    deblock_chroma_mb_frame(&mut got, 0, 16, 2 * h, &grid, 1, 1, 2, -2, depth, offsets, false, &record);
+                    assert_eq!(got.cb, want.cb);
+                    assert_eq!(got.cr, want.cr);
+                }
+            }
+        }
     }
 
     #[test]
