@@ -478,6 +478,37 @@ struct MbWriter {
     chroma_array_type: u32,
 }
 
+/// Clip1 and store together. Rows are 16 samples for Y, 8 for 4:2:0
+/// and 4:2:2 chroma. The stride includes any skipped field rows.
+fn store_inter_rows<const W: usize>(
+    plane: &mut Samples,
+    start: usize,
+    stride: usize,
+    samples: &[i32],
+    max: i32,
+) {
+    let (rows, tail) = samples.as_chunks::<W>();
+    debug_assert!(tail.is_empty());
+    match plane {
+        Samples::U8(dst) => {
+            for (y, row) in rows.iter().enumerate() {
+                let out = &mut dst[start + y * stride..][..W];
+                for i in 0..W {
+                    out[i] = u8::put(row[i]);
+                }
+            }
+        }
+        Samples::U16(dst) => {
+            for (y, row) in rows.iter().enumerate() {
+                let out = &mut dst[start + y * stride..][..W];
+                for i in 0..W {
+                    out[i] = row[i].clamp(0, max) as u16;
+                }
+            }
+        }
+    }
+}
+
 impl MbWriter {
     /// Build an `MbWriter` for a macroblock given its address and
     /// picture-level MBAFF state.
@@ -584,20 +615,17 @@ impl MbWriter {
 
     /// Write the macroblock's 16x16 luma samples (`samples[y * 16 + x]`)
     /// — [`Self::set_luma`] for each sample, by row.
-    fn write_luma_mb(&self, pic: &mut Picture, samples: &[i32; 256]) {
+    fn write_luma_mb(&self, pic: &mut Picture, samples: &[i32; 256], max: i32) {
         let w = pic.width_in_samples as i32;
         let h = pic.height_in_samples as i32;
         let ys = self.luma_y_stride();
         if self.mb_px >= 0 && self.mb_py >= 0 && self.mb_px + 16 <= w && self.mb_py + 15 * ys < h {
-            let wu = w as usize;
-            for y in 0..16usize {
-                let o = (self.mb_py as usize + y * ys as usize) * wu + self.mb_px as usize;
-                pic.luma.write_i32(o, &samples[y * 16..y * 16 + 16]);
-            }
+            let start = self.mb_py as usize * w as usize + self.mb_px as usize;
+            store_inter_rows::<16>(&mut pic.luma, start, ys as usize * w as usize, samples, max);
         } else {
             for y in 0..16 {
                 for x in 0..16 {
-                    self.set_luma(pic, x, y, samples[(y * 16 + x) as usize]);
+                    self.set_luma(pic, x, y, samples[(y * 16 + x) as usize].clamp(0, max));
                 }
             }
         }
@@ -620,10 +648,10 @@ impl MbWriter {
         pic.set_cr(ax, ay, v);
     }
 
-    /// Write the macroblock's `w`x`h` chroma samples of plane `plane`
-    /// (0 = Cb, 1 = Cr; `samples[y * w + x]`) — [`Self::set_cb`] /
-    /// [`Self::set_cr`] for each sample, by row.
-    fn write_chroma_mb(&self, pic: &mut Picture, plane: u8, samples: &[i32], w: usize, h: usize) {
+    /// Inter 4:2:0 and 4:2:2 chroma blocks are both eight samples wide.
+    fn write_chroma_mb(&self, pic: &mut Picture, plane: u8, samples: &[i32], max: i32) {
+        let w = 8usize;
+        let h = samples.len() / w;
         let cw = pic.chroma_width() as i32;
         let ch = pic.chroma_height() as i32;
         let (x0, y0, ys) = (
@@ -633,14 +661,12 @@ impl MbWriter {
         );
         if x0 >= 0 && y0 >= 0 && x0 + w as i32 <= cw && y0 + (h as i32 - 1) * ys < ch {
             let dst = if plane == 0 { &mut pic.cb } else { &mut pic.cr };
-            for y in 0..h {
-                let o = (y0 as usize + y * ys as usize) * cw as usize + x0 as usize;
-                dst.write_i32(o, &samples[y * w..y * w + w]);
-            }
+            let start = y0 as usize * cw as usize + x0 as usize;
+            store_inter_rows::<8>(dst, start, ys as usize * cw as usize, samples, max);
         } else {
             for y in 0..h {
                 for x in 0..w {
-                    let v = samples[y * w + x];
+                    let v = samples[y * w + x].clamp(0, max);
                     if plane == 0 {
                         self.set_cb(pic, x as i32, y as i32, v);
                     } else {
@@ -5279,14 +5305,7 @@ fn inter_residual_write(
             }
         }
     }
-    // Clip1Y — an 8-bit plane's store saturates to 0..=255 itself.
-    if bit_depth_y > 8 {
-        let max_y = (1i32 << bit_depth_y) - 1;
-        for v in out.iter_mut() {
-            *v = (*v).max(0).min(max_y);
-        }
-    }
-    writer.write_luma_mb(pic, out);
+    writer.write_luma_mb(pic, out, (1i32 << bit_depth_y) - 1);
 
     // -------- Chroma residual + write --------------------------------
     if chroma_array_type == 1 || chroma_array_type == 2 {
@@ -8982,8 +9001,9 @@ fn reconstruct_inter_chroma_residual(
         }
         let (_, mbh_c) = chroma_mb_dims(chroma_array_type);
         let n_c = (mbw_c * mbh_c) as usize;
-        writer.write_chroma_mb(pic, 0, &pred_cb[..n_c], mbw_c as usize, mbh_c as usize);
-        writer.write_chroma_mb(pic, 1, &pred_cr[..n_c], mbw_c as usize, mbh_c as usize);
+        // No residual: prediction already applied Clip1C.
+        writer.write_chroma_mb(pic, 0, &pred_cb[..n_c], u16::MAX as i32);
+        writer.write_chroma_mb(pic, 1, &pred_cr[..n_c], u16::MAX as i32);
         return Ok(());
     }
 
@@ -9096,14 +9116,7 @@ fn reconstruct_inter_chroma_residual(
                 }
             }
         }
-        // Clip1C — an 8-bit plane's store saturates to 0..=255 itself.
-        if bit_depth_c > 8 {
-            let max_c = (1i32 << bit_depth_c) - 1;
-            for v in out.iter_mut() {
-                *v = (*v).max(0).min(max_c);
-            }
-        }
-        writer.write_chroma_mb(pic, plane, out, mbw_c as usize, mbh_c as usize);
+        writer.write_chroma_mb(pic, plane, out, (1i32 << bit_depth_c) - 1);
     }
     let _ = c_mb_px;
     let _ = c_mb_py;
@@ -16718,6 +16731,37 @@ mod tests {
                     y,
                     k
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn inter_stores_match_individual_clipped_samples_on_fields_bands_and_partial_blocks() {
+        let grid = MbGrid::new(2, 2);
+        for depth in 8..=14 {
+            let max = (1i32 << depth) - 1;
+            let values = [i32::MIN, -1, 0, 1, 127, 256, max - 1, max, max + 1, i32::MAX];
+            let y: [i32; 256] = std::array::from_fn(|i| values[i % values.len()]);
+            for kind in [1, 2] {
+                let n = if kind == 1 { 64 } else { 128 };
+                for (width, height, field) in [(32, 32, false), (32, 32, true), (26, 26, true)] {
+                    let mut got = Picture::new(width, height, kind, depth, depth);
+                    let mut want = Picture::new(width, height, kind, depth, depth);
+                    let writer = MbWriter::new(&grid, 3, 16, if field { 1 } else { 16 }, field, field, kind);
+                    writer.write_luma_mb(&mut got, &y, max);
+                    writer.write_chroma_mb(&mut got, 0, &y[..n], max);
+                    writer.write_chroma_mb(&mut got, 1, &y[n..2 * n], u16::MAX as i32);
+                    for (i, &v) in y.iter().enumerate() {
+                        writer.set_luma(&mut want, (i % 16) as i32, (i / 16) as i32, v.clamp(0, max));
+                    }
+                    for i in 0..n {
+                        writer.set_cb(&mut want, (i % 8) as i32, (i / 8) as i32, y[i].clamp(0, max));
+                        writer.set_cr(&mut want, (i % 8) as i32, (i / 8) as i32, y[n + i]);
+                    }
+                    assert_eq!(got.luma, want.luma);
+                    assert_eq!(got.cb, want.cb);
+                    assert_eq!(got.cr, want.cr);
+                }
             }
         }
     }
