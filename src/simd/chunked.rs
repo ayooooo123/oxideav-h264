@@ -194,7 +194,8 @@ mod v4 {
         #[inline(always)]
         pub fn tap6(s0: Self, s1: Self, s2: Self, s3: Self, s4: Self, s5: Self) -> Self {
             Self(core::array::from_fn(|k| {
-                (s0.0[k] + s5.0[k]) - 5 * (s1.0[k] + s4.0[k]) + 20 * (s2.0[k] + s3.0[k])
+                let inner = 4 * (s2.0[k] + s3.0[k]) - (s1.0[k] + s4.0[k]);
+                (s0.0[k] + s5.0[k]) + 5 * inner
             }))
         }
 
@@ -289,7 +290,7 @@ unsafe fn v_tap6_strided(p: *const i32, stride: usize) -> I32x4 {
     }
 }
 
-/// Build `(h + 5)` rows of `w` horizontal 6-tap intermediates (`b1` values, unrounded) without zero-init waste.
+/// Build only the rows of unrounded horizontal taps that the second pass reads.
 #[inline]
 fn build_h_strip(
     src: &[i32],
@@ -299,14 +300,13 @@ fn build_h_strip(
     int_x: i32,
     int_y: i32,
     w: usize,
-    h: usize,
+    rows: core::ops::Range<usize>,
     h_strip: &mut [[MaybeUninit<i32>; MAX_W]; MAX_H],
 ) {
-    let nrows = h + 5;
     let x0 = int_x - 2;
     let x_inside = x0 >= 0 && (x0 + (w + 5) as i32) <= src_w as i32;
     let mut row_buf = [0i32; MAX_ROW_INT];
-    for r in 0..nrows {
+    for r in rows {
         let iy = clip3(0, src_h as i32 - 1, int_y + r as i32 - 2) as usize;
         let out_ptr = h_strip[r].as_mut_ptr().cast::<i32>();
         if x_inside {
@@ -524,7 +524,45 @@ pub fn interpolate_luma(
         return Ok(());
     }
 
-    // 4. All remaining positions need the horizontal 6-tap strip (no zero-init overhead).
+    // e/g/p/r average two independent half samples. With the whole
+    // footprint in the source, neither tap needs an intermediate strip.
+    if x_frac != 2 && y_frac != 2 && int_x >= 2 && int_y >= 2 {
+        let x0 = int_x as usize - 2;
+        let y0 = int_y as usize - 2;
+        if x0 + wu + 5 <= src_width
+            && y0 + hu + 5 <= src_height
+            && src_stride >= src_width
+            && (y0 + hu + 5).checked_mul(src_stride).is_some_and(|end| end <= src.len())
+        {
+            let h_off = (2 + usize::from(y_frac == 3)) * src_stride;
+            let v_off = 2 + usize::from(x_frac == 3);
+            for yl in 0..hu {
+                let top = &src[(y0 + yl) * src_stride + x0..];
+                let row = &mut dst[yl * dst_stride..][..wu];
+                for x in (0..wu).step_by(4) {
+                    // SAFETY: the rectangle above includes the five extra
+                    // rows and columns; wu is a multiple of four.
+                    unsafe {
+                        let p = top.as_ptr().add(x);
+                        let h = h_tap6_ptr(p.add(h_off)).shr5_clip(max_v);
+                        let v = v_tap6_strided(p.add(v_off), src_stride).shr5_clip(max_v);
+                        h.avg(v).store(row.as_mut_ptr().add(x));
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    // Only the diagonal half sample (j) uses six horizontal rows per
+    // output. At e/g/p/r the vertical tap reads the source directly,
+    // and its horizontal partner is b or s at a single row offset.
+    let partner = if y_frac == 1 { 2 } else { 3 };
+    let rows = if x_frac == 2 || y_frac == 2 {
+        0..hu + 5
+    } else {
+        partner..partner + hu
+    };
     let mut h_strip = [[MaybeUninit::<i32>::uninit(); MAX_W]; MAX_H];
     build_h_strip(
         src,
@@ -534,7 +572,7 @@ pub fn interpolate_luma(
         int_x,
         int_y,
         wu,
-        hu,
+        rows,
         &mut h_strip,
     );
     let hs_ptr = h_strip.as_ptr().cast::<i32>();
@@ -612,10 +650,10 @@ pub fn interpolate_luma(
                     v_tap6_strided(cs_ptr.add(yl * MAX_W + x), MAX_W).shr5_clip(max_v)
                 };
                 let hp = hs_ptr.add(yl * MAX_W + x);
-                let other = match y_frac {
-                    1 => I32x4::load(hp.add(2 * MAX_W)).shr5_clip(max_v), // b
-                    2 => v_tap6_strided(hp, MAX_W).shr10_clip(max_v),     // j
-                    _ => I32x4::load(hp.add(3 * MAX_W)).shr5_clip(max_v), // s
+                let other = if y_frac == 2 {
+                    v_tap6_strided(hp, MAX_W).shr10_clip(max_v)
+                } else {
+                    I32x4::load(hp.add(partner * MAX_W)).shr5_clip(max_v)
                 };
                 hm_s.avg(other).store(drow_ptr.add(x));
             }
