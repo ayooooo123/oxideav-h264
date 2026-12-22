@@ -25,7 +25,7 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use oxideav_core::VideoFrame;
+use crate::h264_decoder::DisplayFrame;
 
 use crate::mc::PlaneSrc;
 use crate::picture::MotionGrids;
@@ -49,7 +49,7 @@ pub struct SharedPlanes {
     progress: Mutex<usize>,
     cond: Condvar,
     /// The §C.4 output frame, set when the whole picture is done.
-    output: Mutex<Option<VideoFrame>>,
+    output: Mutex<Option<DisplayFrame>>,
     done: OnceLock<bool>,
     /// The picture's §8.4.1 motion, set once the job derived it (the
     /// co-located motion of later B slices).
@@ -177,8 +177,8 @@ impl SharedPlanes {
     }
 
     /// Store the finished output frame and mark the picture done.
-    pub(crate) fn finish(&self, frame: Option<VideoFrame>) {
-        *self.output.lock().unwrap_or_else(|e| e.into_inner()) = frame;
+    pub(crate) fn finish(&self, frame: DisplayFrame) {
+        *self.output.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
         let _ = self.done.set(true);
         let _g = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         self.cond.notify_all();
@@ -201,7 +201,7 @@ impl SharedPlanes {
     }
 
     /// Take the output frame (after [`Self::wait_done`]).
-    pub(crate) fn take_output(&self) -> Option<VideoFrame> {
+    pub(crate) fn take_output(&self) -> Option<DisplayFrame> {
         self.output.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
@@ -302,14 +302,14 @@ impl Pool {
                             let task = {
                                 let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
                                 loop {
+                                    if q.shutdown {
+                                        break None;
+                                    }
                                     if let Some(t) = q.high.pop_front() {
                                         break Some(t);
                                     }
                                     if let Some(t) = q.low.pop_front() {
                                         break Some(t);
-                                    }
-                                    if q.shutdown {
-                                        break None;
                                     }
                                     q = shared.cond.wait(q).unwrap_or_else(|e| e.into_inner());
                                 }
@@ -614,16 +614,17 @@ pub(crate) struct FtDeblock<'a> {
 /// macroblock row by macroblock row, the inter macroblocks (each once
 /// the reference rows it reads are published), then the intra
 /// macroblocks in decoding order; with `deblock`, row `r − 1` is
-/// filtered once row `r` is reconstructed. With `publish`, every band
-/// is published as soon as it is final. `false` when a reference
-/// picture's job failed.
+/// filtered once row `r` is reconstructed. Publish each reference band
+/// as soon as it is final. Return `false` on cancellation or a failed
+/// reference. Serial reconstruction has no outstanding job to cancel.
 pub(crate) fn run_pixels(
     pic: &mut Picture,
     grid: &mut MbGrid,
     works: &[FtSliceWork],
     deblock: Option<FtDeblock<'_>>,
-    publish: Option<&SharedPlanes>,
+    job: Option<&SharedPlanes>,
 ) -> bool {
+    let publish = job.filter(|p| p.bands() != 0);
     let mb_w = grid.width_in_mbs as usize;
     let mb_h = grid.height_in_mbs as usize;
     let mut rows_inter: Vec<Vec<(usize, usize)>> = vec![Vec::new(); mb_h];
@@ -658,6 +659,10 @@ pub(crate) fn run_pixels(
     };
     let mut needs: Vec<(*const SharedPlanes, usize, &SharedPlanes)> = Vec::new();
     for y in 0..mb_h {
+        // Only abort can complete this job before its worker returns.
+        if job.is_some_and(|p| p.is_done().is_some()) {
+            return false;
+        }
         // Wait for the reference rows this row's motion reaches.
         needs.clear();
         for &(si, ji) in &rows_inter[y] {
