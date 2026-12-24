@@ -908,70 +908,70 @@ impl<const N: usize> EdgeLines<N> {
         }
     }
 
-    /// Load `n` lines of `depth` samples per side: line `k` has q0 at
-    /// `buf[q0 + k * along]`, `qi` / `pi` at `± across` steps.
-    #[inline]
+    /// Load samples p_0..p_{D−1} / q_0..q_{D−1} of the `N` lines of an
+    /// edge. Across a horizontal edge line `k` has q0 at `buf[q0 + k]`
+    /// and p_i / q_i rows `stride` apart; across a vertical edge line
+    /// `k` is the `2 * D` contiguous samples around `buf[q0 + k *
+    /// stride]`, so each line costs one bounds check.
+    #[inline(always)]
     #[allow(clippy::needless_range_loop)] // lanes x sample depth
-    pub(crate) fn load<S: Sample>(
+    pub(crate) fn load<S: Sample, const D: usize>(
         &mut self,
         buf: &[S],
         q0: usize,
-        across: usize,
-        along: usize,
-        n: usize,
-        depth: usize,
+        stride: usize,
+        vertical: bool,
     ) {
-        if along == 1 {
-            // Horizontal edge: each p_i / q_i is a contiguous row.
-            for i in 0..depth {
-                let pr = &buf[q0 - (i + 1) * across..][..n];
-                let qr = &buf[q0 + i * across..][..n];
-                for k in 0..n {
-                    self.p[i][k] = pr[k].get();
-                    self.q[i][k] = qr[k].get();
+        if vertical {
+            for k in 0..N {
+                let start = q0 + k * stride - D;
+                let line = &buf[start..start + 2 * D];
+                for i in 0..D {
+                    self.p[i][k] = line[D - 1 - i].get();
+                    self.q[i][k] = line[D + i].get();
                 }
             }
         } else {
-            for k in 0..n {
-                let line = &buf[q0 + k * along - depth * across..][..2 * depth * across];
-                for i in 0..depth {
-                    self.p[i][k] = line[(depth - 1 - i) * across].get();
-                    self.q[i][k] = line[(depth + i) * across].get();
+            for i in 0..D {
+                let pr = &buf[q0 - (i + 1) * stride..][..N];
+                let qr = &buf[q0 + i * stride..][..N];
+                for k in 0..N {
+                    self.p[i][k] = pr[k].get();
+                    self.q[i][k] = qr[k].get();
                 }
             }
         }
     }
 
-    /// Store samples p_0..p_{depth−1} / q_0..q_{depth−1} of `n` lines
-    /// back (the layout of [`Self::load`]).
-    #[inline]
+    /// Store samples p_0..p_{D−1} / q_0..q_{D−1} of the `N` lines back
+    /// (the layout of [`Self::load`]).
+    #[inline(always)]
     #[allow(clippy::needless_range_loop)] // lanes x sample depth
-    pub(crate) fn store<S: Sample>(
+    pub(crate) fn store<S: Sample, const D: usize>(
         &self,
         buf: &mut [S],
         q0: usize,
-        across: usize,
-        along: usize,
-        n: usize,
-        depth: usize,
+        stride: usize,
+        vertical: bool,
     ) {
-        if along == 1 {
-            for i in 0..depth {
-                let pr = &mut buf[q0 - (i + 1) * across..][..n];
-                for k in 0..n {
-                    pr[k] = S::put(self.p[i][k]);
-                }
-                let qr = &mut buf[q0 + i * across..][..n];
-                for k in 0..n {
-                    qr[k] = S::put(self.q[i][k]);
+        if vertical {
+            for k in 0..N {
+                let start = q0 + k * stride - D;
+                let line = &mut buf[start..start + 2 * D];
+                for i in 0..D {
+                    line[D - 1 - i] = S::put(self.p[i][k]);
+                    line[D + i] = S::put(self.q[i][k]);
                 }
             }
         } else {
-            for k in 0..n {
-                let line = &mut buf[q0 + k * along - depth * across..][..2 * depth * across];
-                for i in 0..depth {
-                    line[(depth - 1 - i) * across] = S::put(self.p[i][k]);
-                    line[(depth + i) * across] = S::put(self.q[i][k]);
+            for i in 0..D {
+                let pr = &mut buf[q0 - (i + 1) * stride..][..N];
+                for k in 0..N {
+                    pr[k] = S::put(self.p[i][k]);
+                }
+                let qr = &mut buf[q0 + i * stride..][..N];
+                for k in 0..N {
+                    qr[k] = S::put(self.q[i][k]);
                 }
             }
         }
