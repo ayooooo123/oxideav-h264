@@ -3133,8 +3133,10 @@ fn reconstruct_chroma_intra(
             }
             continue;
         }
-        let mut pred_samples = vec![0i32; out_len];
-        predict_chroma(chroma_mode, &samples, ct, bit_depth_c, &mut pred_samples);
+        // At most 8x16 (4:2:2) samples; stack scratch, no per-MB heap.
+        let mut pred_buf = [0i32; 128];
+        let pred_samples = &mut pred_buf[..out_len];
+        predict_chroma(chroma_mode, &samples, ct, bit_depth_c, pred_samples);
 
         let qp_c = if plane == 0 { qp_cb } else { qp_cr };
         let sl4 = if plane == 0 { &sl4_cb } else { &sl4_cr };
@@ -3149,7 +3151,7 @@ fn reconstruct_chroma_intra(
                 mb,
                 plane,
                 cbp_chroma,
-                &pred_samples,
+                pred_samples,
                 true,
                 qp_c,
                 qs_c,
@@ -3223,7 +3225,8 @@ fn reconstruct_chroma_intra(
         // §8.5.4 step 2 — assemble the (MbWidthC)x(MbHeightC) rMb
         // (eq. 8-307) first: the §8.5.15 lossless DPCM (§8.5.4 step 3)
         // spans the WHOLE chroma MB, crossing 4x4 block boundaries.
-        let mut rmb = vec![0i32; out_len];
+        let mut rmb_buf = [0i32; 128];
+        let rmb = &mut rmb_buf[..out_len];
         for blk in 0..n_ac {
             // DC coefficient for this 4x4 block.
             let dc_c = if chroma_array_type == 1 {
@@ -3261,12 +3264,7 @@ fn reconstruct_chroma_intra(
         // §8.5.4 step 3 — lossless chroma DPCM: intra_chroma_pred_mode
         // 1 (horizontal) / 2 (vertical) → horPredFlag = 2 − mode.
         if bypass && (chroma_mode_idx == 1 || chroma_mode_idx == 2) {
-            intra_bypass_dpcm(
-                &mut rmb,
-                mbw_c as usize,
-                mbh_c as usize,
-                chroma_mode_idx == 1,
-            );
+            intra_bypass_dpcm(rmb, mbw_c as usize, mbh_c as usize, chroma_mode_idx == 1);
         }
 
         // §8.5.4 step 4 (eq. 8-308) — prediction add + clip + write.
@@ -11983,15 +11981,15 @@ impl FrameMbEdges<'_> {
                     continue;
                 };
                 let tc0: [i32; EDGE_LINES] = tc0_lanes(&bs, index_a, self.bit_depth);
-                let (q0, across, along) = if horizontal {
-                    ((y0 + 4 * edge as usize) * stride + x0, stride, 1)
+                let q0 = if horizontal {
+                    (y0 + 4 * edge as usize) * stride + x0
                 } else {
-                    (y0 * stride + x0 + 4 * edge as usize, 1, stride)
+                    y0 * stride + x0 + 4 * edge as usize
                 };
                 let mut lines = EdgeLines::<EDGE_LINES>::new();
-                lines.load(buf, q0, across, along, EDGE_LINES, 4);
+                lines.load::<_, 4>(buf, q0, stride, !horizontal);
                 filter_lines_luma(&mut lines, &bs, &tc0, alpha, beta, self.max);
-                lines.store(buf, q0, across, along, EDGE_LINES, 3);
+                lines.store::<_, 3>(buf, q0, stride, !horizontal);
             }
         }
     }
@@ -12557,10 +12555,10 @@ fn deblock_chroma_mb_frame(
         if bs.iter().all(|&b| b == 0) {
             continue;
         }
-        let (q0, across, along) = if horizontal {
-            ((y0 + off as usize) * stride + x0, stride, 1)
+        let q0 = if horizontal {
+            (y0 + off as usize) * stride + x0
         } else {
-            (y0 * stride + x0 + off as usize, 1, stride)
+            y0 * stride + x0 + off as usize
         };
         // Both chroma planes, each with its own QPC (§8.7.2.2).
         for (plane, &qp_offset) in qp_offsets.iter().enumerate() {
@@ -12574,11 +12572,11 @@ fn deblock_chroma_mb_frame(
             if lines == 8 {
                 let bs8: [i32; 8] = std::array::from_fn(|k| bs[k]);
                 chroma_edge_lines(
-                    buf, &bs8, index_a, alpha, beta, bit_depth, max, q0, across, along,
+                    buf, &bs8, index_a, alpha, beta, bit_depth, max, q0, stride, !horizontal,
                 );
             } else {
                 chroma_edge_lines(
-                    buf, &bs, index_a, alpha, beta, bit_depth, max, q0, across, along,
+                    buf, &bs, index_a, alpha, beta, bit_depth, max, q0, stride, !horizontal,
                 );
             }
         }
@@ -12598,21 +12596,21 @@ fn chroma_edge_lines<const N: usize>(
     bit_depth: u32,
     max: i32,
     q0: usize,
-    across: usize,
-    along: usize,
+    stride: usize,
+    vertical: bool,
 ) {
     let tc0 = tc0_lanes(bs, index_a, bit_depth);
     let mut e = EdgeLines::<N>::new();
     match buf {
         Samples::U8(v) => {
-            e.load(v, q0, across, along, N, 2);
+            e.load::<_, 2>(v, q0, stride, vertical);
             filter_lines_chroma(&mut e, bs, &tc0, alpha, beta, max);
-            e.store(v, q0, across, along, N, 1);
+            e.store::<_, 1>(v, q0, stride, vertical);
         }
         Samples::U16(v) => {
-            e.load(v, q0, across, along, N, 2);
+            e.load::<_, 2>(v, q0, stride, vertical);
             filter_lines_chroma(&mut e, bs, &tc0, alpha, beta, max);
-            e.store(v, q0, across, along, N, 1);
+            e.store::<_, 1>(v, q0, stride, vertical);
         }
     }
 }

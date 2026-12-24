@@ -4646,6 +4646,13 @@ fn parse_residual_cabac_only(
     }
 
     // --- Luma AC / 4x4 blocks / 8x8 blocks ---
+    // One allocation for the blocks pushed below instead of the 4 → 8 →
+    // 16 growth steps.
+    out.residual_luma.reserve_exact(if mb_type.is_intra_16x16() {
+        if cbp_luma == 15 { 16 } else { 0 }
+    } else {
+        4 * (cbp_luma & 15).count_ones() as usize
+    });
     if mb_type.is_intra_16x16() {
         if cbp_luma == 15 {
             for blk_idx in 0..16u8 {
